@@ -80,7 +80,7 @@ function createChainNominations({
     const { ownerAddress, ...publicItem } = nomination;
     const result = { nomination: publicItem, xpAwarded, petXpAwarded: xpAwarded, epochXpAwarded: xpAwarded,
       rewardEligibility: nomination.rewardEligibility };
-    if (identity.chain === 'solana') result.epochId = epochWindow(Date.parse(submittedAt)).id;
+    result.epochId = epochWindow(Date.parse(submittedAt)).id;
     saveState(state);
     return { ...snapshot(owner), result };
   }
