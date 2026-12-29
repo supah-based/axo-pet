@@ -13,6 +13,8 @@ Read HANDOFF.md, README.md, CONTRIBUTING.md, SECURITY.md and docs/MIGRATION_PLAN
 
 ## Collaboration with AXO on OpenClaw
 
+- Latest contract feeding exchange is docs/handoffs/AXO-026.md. Use docs/runbooks/solana-contract-feeding.md to integrate the existing host. Keep Solana mint case, finalized mainnet verification, original signed identity, the shared cross-chain quota and a single XP ledger. Preserve research-only mode until support is advertised. The source preview never issues credits.
+
 - Active Bazaar artwork: docs/handoffs/AXO-025.md. Use the versioned fitted lookbook for character promotion and exact matching try-on links; set cards show actual individual member art. Never restore old catalog `showcases`/V5 character layers or map V1 numeric ownership to new styles. Preserve archived catalog/metadata, neutral V1 art placeholders, cosmetic-only Previews and V2 locks. Publish Bazaar HTML/JS/CSS plus the complete lookbook model/manifest/media together. Regenerate through build-bazaar-lookbook.mjs and the shared fit plan, not an alternate pose/mask compositor.
 
 - Site menu integration: docs/handoffs/AXO-024.md. Preserve the same-origin `/arena/` anchor in static page headers and the small Pet ecosystem shell. Publish HTML, versioned shell and `arena-navigation.css` together; compare host-only shell differences and update extra host Hatchery templates. The global AXO Vision nav and wallet/API authority remain host-owned. Menu availability never bypasses Arena authentication or changes Preview/V2 locks. Keep short mobile menus scrollable and local preview explicitly labeled.
