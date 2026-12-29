@@ -1,5 +1,7 @@
 # AXO Pet build-agent handoff
 
+Current Scout League exchange [AXO-028 · Discovery receipts](docs/handoffs/AXO-028.md) pins [Pet PR #34](https://github.com/supah-based/axo-pet/pull/34) and Streams 0.3.55. The implementation passed local checks and CI. The private handler, ledger readback, host acknowledgment and activation remain pending.
+
 Current Scout Rush exchange [AXO-027 · Pet and Epoch XP](docs/handoffs/AXO-027.md) pins the matching Streams release and [Pet PR #33](https://github.com/supah-based/axo-pet/pull/33). The source passed local checks and CI. The signed route, private receipt readback, host acknowledgment and live activation remain pending.
 
 Current Hatchery exchange [AXO-026 · Solana mint feeds](docs/handoffs/AXO-026.md) connects verified mainnet mints to the original Pet and Epoch XP writer. [Draft PR #31](https://github.com/supah-based/axo-pet/pull/31) on `codex/solana-contract-feeding` has 476 passing local checks and three passing CI jobs on `ac58ed596312e8a63f1cc376b8d98bb8de635a2d`. AXO-026 is READY_FOR_AXO. The authenticated host handler, storage checks, acknowledgment and live activation are pending.
