@@ -2,6 +2,8 @@
 
 const crypto = require('crypto');
 const net = require('node:net');
+const { solanaFeed } = require('./solana-scout.cjs');
+const { createChainNominations } = require('./chain-nominations.cjs');
 const config = require('../config');
 const { readJson } = require('../lib/state-store');
 const { createHatcheryStateRepository } = require('./state-repository');
@@ -2926,7 +2928,7 @@ function crewRaidView(state, raid, owner = null, nowMs = Date.now()) {
   };
 }
 
-function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alphaFile = null, narrativeFile = null, marketDatabaseFile = null, protocolConfig = {}, participationIdentityRequired = false, socialRewardMissionsActive = false, socialCreatorMissionsActive = false, now = () => Date.now(), adminWallets = [], moderatorWallets = [], inspectEvidence = async ({ type }) => ({ contract: { status: type === 'contract_scout' ? 'DEPLOYED_CONTRACT' : 'NOT_REQUIRED', rewardEligible: true, proofStrength: 'ENGINE_TEST_PINNED' }, identity: { activityVerified: true, rewardActivityVerified: true, activityScore: 20, source: 'ENGINE_DEFAULT' }, projectSafety: type === 'contract_scout' ? { status: 'ANALYTICS_AVAILABLE', eligible: true, corroborationEligible: true, analyticsAvailable: true, qualityGatePassed: true, score: 60, posture: 'NAVIGABLE_WITH_CAUTION', criticalFlags: [], cautionFlags: [], checkedAt: new Date().toISOString(), sourceStatus: 'TEST_DEFAULT', name: null, symbol: null, liquidityUsd: 0 } : null }) }) {
+function createHatcheryEngine({ solanaRpcUrl = null, stateFile, databaseFile = null, radarFile, alphaFile = null, narrativeFile = null, marketDatabaseFile = null, protocolConfig = {}, participationIdentityRequired = false, socialRewardMissionsActive = false, socialCreatorMissionsActive = false, now = () => Date.now(), adminWallets = [], moderatorWallets = [], inspectEvidence = async ({ type }) => ({ contract: { status: type === 'contract_scout' ? 'DEPLOYED_CONTRACT' : 'NOT_REQUIRED', rewardEligible: true, proofStrength: 'ENGINE_TEST_PINNED' }, identity: { activityVerified: true, rewardActivityVerified: true, activityScore: 20, source: 'ENGINE_DEFAULT' }, projectSafety: type === 'contract_scout' ? { status: 'ANALYTICS_AVAILABLE', eligible: true, corroborationEligible: true, analyticsAvailable: true, qualityGatePassed: true, score: 60, posture: 'NAVIGABLE_WITH_CAUTION', criticalFlags: [], cautionFlags: [], checkedAt: new Date().toISOString(), sourceStatus: 'TEST_DEFAULT', name: null, symbol: null, liquidityUsd: 0 } : null }) }) {
   const feedingInFlight = new Set();
   const projectContributionQueues = new Map();
   const projectQueueDepth = new Map();
@@ -3302,6 +3304,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       canonicalAxoCorroboration: canonicalAxoCorroborationView(state, owner, now()),
       tasks: personalizedTasks(player, radar, now()).map((task) => ({ ...task, completed: completedToday.has(task.id) })),
       projectQuests: crewProjectViews(state, owner, now()),
+      solanaScout: nominations.capability(state, owner),
       crossChainNominations: (state.crossChainNominations || []).filter((item) => item.ownerAddress === owner).slice(-25).reverse().map(({ ownerAddress, ...item }) => item),
       communityScams: Object.values(state.communityScamRegistry || {}).sort((a, b) => String(b.flaggedAt || '').localeCompare(String(a.flaggedAt || ''))).slice(0, 50),
       crewExpedition: buildCrewExpedition(radar, state.contributions, now()),
@@ -6538,71 +6541,15 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       nominationContributionId: nomination.id,
     };
   }
+  const nominations = createChainNominations({
+    now, solanaRpcUrl, requirePlayer, requireXpParticipation, requireCanonicalAxoQuestAccess,
+    normalizeAddress, subjectKey: (chainId, token) => require('../chains/registry').subjectKey(chainId, token),
+    sanitizeProjectEnrichment, xpAwarded: MULTICHAIN_CONTRACT_DISCOVERY_XP,
+    feedReply: xp => currentLevel(xp) >= 10 ? matureReply('feed') : companionReply('feed'),
+    queueEpochLedgerReward, recordEvent, saveState, snapshot, epochWindow,
+  });
   async function contribute(address, input, context = {}) {
-    if (input?.chainId !== undefined) {
-      const { subjectKey } = require('../chains/registry');
-      const { owner, state, player } = requirePlayer(address);
-      requireXpParticipation(player);
-      if (player.moderation?.alphaMining?.status === 'BLOCKED') throw new Error('alpha_mining_wallet_blocked');
-      requireCanonicalAxoQuestAccess(state, player);
-      if (input.type !== 'contract_scout' || input.taskId !== 'cross_chain_nomination' || input.upgradeContributionId || input.alphaCall) throw new Error('cross_chain_nomination_only');
-      if (![8453, 5042, 1, 56].includes(input.chainId)) throw new Error('cross_chain_unsupported');
-      const tokenAddress = normalizeAddress(input.data);
-      if (!tokenAddress || input.entity || input.verdict || input.heatScore !== undefined || input.confidence !== undefined || input.evidenceUrl || input.reason || input.observedAt || input.contradiction) throw new Error('cross_chain_nomination_address_only');
-      const key = subjectKey(input.chainId, tokenAddress);
-      const nominations = state.crossChainNominations || [];
-      if (!Array.isArray(nominations) || nominations.length >= 5_000) throw new Error('cross_chain_nomination_capacity');
-      if (nominations.some((item) => item.ownerAddress === owner && item.subjectKey === key)) throw new Error('cross_chain_nomination_duplicate');
-      const submittedAt = new Date(now()).toISOString();
-      if (nominations.filter((item) => item.ownerAddress === owner && item.submittedAt?.slice(0, 10) === submittedAt.slice(0, 10)).length >= 3) throw new Error('cross_chain_nomination_daily_limit');
-      const proof = context.chainProof;
-      if (!proof || proof.chainId !== input.chainId || normalizeAddress(proof.address) !== tokenAddress ||
-          proof.caipNetworkId !== `eip155:${input.chainId}` || proof.subjectKey !== key || proof.codeObserved !== true ||
-          !['FIVE_CHAIN_LATEST_CODE_SCAN', 'EXPLICIT_CHAIN_LATEST_CODE_CHECK'].includes(proof.source) ||
-          proof.proof !== 'CODE_OBSERVED_NOT_CONTRACT_OR_FINALITY_VERIFIED') throw new Error('cross_chain_nomination_code_proof_required');
-      const projectContext = context.projectContext
-        ? sanitizeProjectEnrichment(context.projectContext, { chainId: input.chainId, address: tokenAddress })
-        : null;
-      const nominationId = crypto.randomUUID();
-      const evidenceHash = `0x${crypto.createHash('sha256').update(JSON.stringify({
-        nominationId, owner, subjectKey: key, proofSource: proof.source, proof: proof.proof,
-        dexscreenerStatus: projectContext?.deterministic?.dexscreener?.status || 'UNAVAILABLE', submittedAt,
-      })).digest('hex')}`;
-      const sourceHash = `0x${crypto.createHash('sha256').update(JSON.stringify({
-        chainId: input.chainId, caipNetworkId: proof.caipNetworkId, address: tokenAddress,
-        source: proof.source, proof: proof.proof,
-      })).digest('hex')}`;
-      const xpAwarded = MULTICHAIN_CONTRACT_DISCOVERY_XP;
-      const nomination = { id: nominationId, ownerAddress: owner, chainId: input.chainId,
-        caipNetworkId: `eip155:${input.chainId}`, subjectKey: key, address: tokenAddress,
-        status: 'VERIFIED_CHAIN_RESEARCH_NOMINATION', submittedAt, xpAwarded,
-        petXpAwarded: xpAwarded, epochXpAwarded: xpAwarded, evidenceHash, sourceHash,
-        projectContext, proof: { source: proof.source, strength: proof.proof, codeObserved: true },
-        consensusEligible: false, affectsProductionRanking: false, productionEligible: false,
-        competitiveEligible: true, rewardEligibility: { eligible: true, reason: 'MULTICHAIN_CONTRACT_DISCOVERY', baseXp: xpAwarded } };
-      state.crossChainNominations = [...nominations, nomination];
-      player.pet.xp += xpAwarded;
-      player.updatedAt = submittedAt;
-      player.pet.lastReply = currentLevel(player.pet.xp) >= 10 ? matureReply('feed') : companionReply('feed');
-      queueEpochLedgerReward(state, {
-        id: `multichain-contract:${nominationId}`, player, amount: xpAwarded,
-        reasonCode: 'MULTICHAIN_CONTRACT_DISCOVERY', evidenceHash, sourceHash,
-        recordedAt: submittedAt, sourceId: nominationId, receiptId: nominationId,
-        receiptClass: 'MULTICHAIN_CONTRACT_DISCOVERY', countsAsReceipt: true,
-      });
-      recordEvent(state, 'MULTICHAIN_PROJECT_NOMINATED', player.id, {
-        nominationId, chainId: input.chainId, caipNetworkId: nomination.caipNetworkId,
-        subjectKey: key, xp: xpAwarded, epochXp: xpAwarded, evidenceHash,
-        consensusEligible: false, affectsContributorTrust: false,
-        affectsProductionRanking: false, productionEligible: false,
-      }, submittedAt);
-      saveState(state);
-      return { ...snapshot(owner), result: {
-        nomination: (({ ownerAddress, ...publicItem }) => publicItem)(nomination),
-        xpAwarded, petXpAwarded: xpAwarded, epochXpAwarded: xpAwarded,
-        rewardEligibility: nomination.rewardEligibility,
-      } };
-    }
+    if (input?.chainId !== undefined || solanaFeed(input)) return nominations.submit(address, input, context);
     const idempotencyKey = safeText(context.idempotencyKey, 180) || null;
     if (idempotencyKey) {
       const owner = requireAddress(address);

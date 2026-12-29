@@ -175,3 +175,7 @@
 **Decision:** Add three explicit unguided practice styles whose pure policy evaluates at most 36 actual V1 exchanges using accepted fighter state and four resolved move types. Keep current submissions/identity/preview/clock outside policy inputs, commit once before human input and preserve existing commitments. New style metadata is optional; ordinary/guided/old rooms retain legacy decisions and historical combat/replay rules stay unchanged. Share a gear-free bot factory, including new tutorial replay entries. Serve presentation metadata/CSS publicly, not the evaluator/service. Publish the server/client unit together.
 
 **Reason:** A raw-value opponent did not demonstrate important combat interactions or recovery choices. More useful adversaries can improve tactical practice without an unversioned PvP rebalance or new XP/gear authority. Distinct styles and finite mirrored comparisons are different from human difficulty acceptance. Optional metadata allows rollback without migrating player state. See ARENA_ADAPTIVE_SPARRING.md and AXO-022.
+
+## ADR-031 — Mainnet Solana mint discovery on the existing XP ledger
+
+The host verifies finalized Solana mint accounts and preserves case-sensitive network subjects. Ethereum-compatible contracts and Solana mints use one nomination writer, wallet quota and existing Epoch reward reason. Only the authoritative host may enable this feature on a signed snapshot. The read-only Pet preview and Arena never issue XP. See [AXO-026](runbooks/solana-contract-feeding.md).
