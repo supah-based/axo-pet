@@ -23,7 +23,7 @@
     "test:schemas": "npm --workspace @axo/pet-schemas test",
     "test:style": "node --test packages/visual-engine/test/*.test.mjs",
     "test:wardrobe": "node --test tests/wardrobe-*.test.mjs",
-    "test:pet-api": "node --test tests/pet-api.test.mjs tests/solana-scout.test.mjs",
+    "test:pet-api": "node --test tests/pet-api.test.mjs tests/solana-scout.test.mjs tests/scout-rush.test.mjs",
     "test:passport": "node --test tests/passport.test.mjs",
     "dev:pet-api": "node apps/pet-api/src/start.mjs",
     "inspect:live": "node scripts/inspect-live.mjs",

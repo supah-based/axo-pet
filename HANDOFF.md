@@ -1,5 +1,7 @@
 # AXO Pet build-agent handoff
 
+Current Scout Rush exchange [AXO-027 · Pet and Epoch XP](docs/handoffs/AXO-027.md) pins the matching Streams release and [Pet PR #33](https://github.com/supah-based/axo-pet/pull/33). The source passed local checks and CI. The signed route, private receipt readback, host acknowledgment and live activation remain pending.
+
 Current Hatchery exchange [AXO-026 · Solana mint feeds](docs/handoffs/AXO-026.md) connects verified mainnet mints to the original Pet and Epoch XP writer. [Draft PR #31](https://github.com/supah-based/axo-pet/pull/31) on `codex/solana-contract-feeding` has 476 passing local checks and three passing CI jobs on `ac58ed596312e8a63f1cc376b8d98bb8de635a2d`. AXO-026 is READY_FOR_AXO. The authenticated host handler, storage checks, acknowledgment and live activation are pending.
 
 Current Bazaar correction: [AXO-025 — Fitted artwork](docs/handoffs/AXO-025.md), branch `codex/bazaar-fitted-artwork`. Replaces old character promotion with six current fitted clothing portraits, exact outfit links and 43 normalized item thumbnails. Set cards show their actual five pieces; V1 inventory art uses neutral placeholders without remapping numeric ownership. All 469 checks pass. Exact implementation `6182d57479c40e3d76fc05d7cc84edb6fe65505d` and all three CI jobs pass; [draft PR #25](https://github.com/supah-based/axo-pet/pull/25). AXO-025 is READY_FOR_AXO. Preview cosmetics and V2 locks remain intact; AXO acknowledgment/live publication remain pending.

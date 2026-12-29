@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const net = require('node:net');
 const { solanaFeed } = require('./solana-scout.cjs');
 const { createChainNominations } = require('./chain-nominations.cjs');
+const { createScoutRush, SCOUT_RUSH_XP_REASON_CODES } = require('./scout-rush.cjs');
 const config = require('../config');
 const { readJson } = require('../lib/state-store');
 const { createHatcheryStateRepository } = require('./state-repository');
@@ -2089,6 +2090,7 @@ function xpFromEvent(event) {
 }
 function sprintPointsFromEvent(event) {
   const xp = xpFromEvent(event); const type = event?.type;
+  if (type === 'SCOUT_RUSH_REWARDED') return 0;
   if (['EXPEDITION_RECEIPT_SUBMITTED', 'PROJECT_QUEST_PUBLISHED', 'PROJECT_QUEST_CORROBORATED', 'PROJECT_QUEST_SCAM_VOTE', 'EXPEDITION_OUTCOME_SETTLED'].includes(type)) return xp * 3;
   if (type === 'CALIBRATION_COMPLETED') return Math.min(3, xp);
   if (type === 'CARE_ACTION') return Math.min(1, xp);
@@ -2106,6 +2108,7 @@ const PET_ACTION_LABELS = Object.freeze({
   EXPEDITION_RECEIPT_SUBMITTED: 'Fed AXO blockchain intelligence',
   PROJECT_QUEST_PUBLISHED: 'Published a project corroboration feeding',
   MULTICHAIN_PROJECT_NOMINATED: 'Mapped a verified contract on a supported chain',
+  SCOUT_RUSH_REWARDED: 'Earned XP in Scout Rush',
   PROJECT_QUEST_CORROBORATED: 'Corroborated a community project',
   PROJECT_QUEST_SCAM_VOTE: 'Flagged a community project for scam review',
   PROJECT_COMMUNITY_SCAM_FLAGGED: 'Recorded a three-Crew community scam quorum',
@@ -2928,7 +2931,7 @@ function crewRaidView(state, raid, owner = null, nowMs = Date.now()) {
   };
 }
 
-function createHatcheryEngine({ solanaRpcUrl = null, stateFile, databaseFile = null, radarFile, alphaFile = null, narrativeFile = null, marketDatabaseFile = null, protocolConfig = {}, participationIdentityRequired = false, socialRewardMissionsActive = false, socialCreatorMissionsActive = false, now = () => Date.now(), adminWallets = [], moderatorWallets = [], inspectEvidence = async ({ type }) => ({ contract: { status: type === 'contract_scout' ? 'DEPLOYED_CONTRACT' : 'NOT_REQUIRED', rewardEligible: true, proofStrength: 'ENGINE_TEST_PINNED' }, identity: { activityVerified: true, rewardActivityVerified: true, activityScore: 20, source: 'ENGINE_DEFAULT' }, projectSafety: type === 'contract_scout' ? { status: 'ANALYTICS_AVAILABLE', eligible: true, corroborationEligible: true, analyticsAvailable: true, qualityGatePassed: true, score: 60, posture: 'NAVIGABLE_WITH_CAUTION', criticalFlags: [], cautionFlags: [], checkedAt: new Date().toISOString(), sourceStatus: 'TEST_DEFAULT', name: null, symbol: null, liquidityUsd: 0 } : null }) }) {
+function createHatcheryEngine({ solanaRpcUrl = null, scoutRushSecret = null, stateFile, databaseFile = null, radarFile, alphaFile = null, narrativeFile = null, marketDatabaseFile = null, protocolConfig = {}, participationIdentityRequired = false, socialRewardMissionsActive = false, socialCreatorMissionsActive = false, now = () => Date.now(), adminWallets = [], moderatorWallets = [], inspectEvidence = async ({ type }) => ({ contract: { status: type === 'contract_scout' ? 'DEPLOYED_CONTRACT' : 'NOT_REQUIRED', rewardEligible: true, proofStrength: 'ENGINE_TEST_PINNED' }, identity: { activityVerified: true, rewardActivityVerified: true, activityScore: 20, source: 'ENGINE_DEFAULT' }, projectSafety: type === 'contract_scout' ? { status: 'ANALYTICS_AVAILABLE', eligible: true, corroborationEligible: true, analyticsAvailable: true, qualityGatePassed: true, score: 60, posture: 'NAVIGABLE_WITH_CAUTION', criticalFlags: [], cautionFlags: [], checkedAt: new Date().toISOString(), sourceStatus: 'TEST_DEFAULT', name: null, symbol: null, liquidityUsd: 0 } : null }) }) {
   const feedingInFlight = new Set();
   const projectContributionQueues = new Map();
   const projectQueueDepth = new Map();
@@ -3305,6 +3308,7 @@ function createHatcheryEngine({ solanaRpcUrl = null, stateFile, databaseFile = n
       tasks: personalizedTasks(player, radar, now()).map((task) => ({ ...task, completed: completedToday.has(task.id) })),
       projectQuests: crewProjectViews(state, owner, now()),
       solanaScout: nominations.capability(state, owner),
+      ...(scoutRushSecret && { scoutRush: scoutRush.capability(state, owner) || undefined }),
       crossChainNominations: (state.crossChainNominations || []).filter((item) => item.ownerAddress === owner).slice(-25).reverse().map(({ ownerAddress, ...item }) => item),
       communityScams: Object.values(state.communityScamRegistry || {}).sort((a, b) => String(b.flaggedAt || '').localeCompare(String(a.flaggedAt || ''))).slice(0, 50),
       crewExpedition: buildCrewExpedition(radar, state.contributions, now()),
@@ -6541,6 +6545,10 @@ function createHatcheryEngine({ solanaRpcUrl = null, stateFile, databaseFile = n
       nominationContributionId: nomination.id,
     };
   }
+  const scoutRush = createScoutRush({
+    secret: scoutRushSecret, now, requirePlayer, requireXpParticipation, epochWindow,
+    rewardEntries, queueEpochLedgerReward, recordEvent, saveState,
+  });
   const nominations = createChainNominations({
     now, solanaRpcUrl, requirePlayer, requireXpParticipation, requireCanonicalAxoQuestAccess,
     normalizeAddress, subjectKey: (chainId, token) => require('../chains/registry').subjectKey(chainId, token),
@@ -7559,6 +7567,7 @@ function createHatcheryEngine({ solanaRpcUrl = null, stateFile, databaseFile = n
       || SOCIAL_CREATOR_XP_REASON_CODES[reasonCode]
       || WEB_REFERRAL_XP_REASON_CODES[reasonCode]
       || CREW_MILESTONE_XP_REASON_CODES[reasonCode]
+      || SCOUT_RUSH_XP_REASON_CODES[reasonCode]
       || CONTRACT_QUEST_XP_REASON_CODES[reasonCode];
     if (!player || !rule || !Number.isInteger(cleanAmount) || cleanAmount === 0 || Math.abs(cleanAmount) > Number(rule.maximumXp || 0)) throw new Error('epoch_xp_reward_invalid');
     const attributionMs = Date.parse(attributedAt || recordedAt || 0);
@@ -9729,7 +9738,7 @@ function createHatcheryEngine({ solanaRpcUrl = null, stateFile, databaseFile = n
       .sort((a, b) => String(a.occurredAt).localeCompare(String(b.occurredAt)) || a.id.localeCompare(b.id))
       .slice(0, boundedLimit);
   }
-  return { snapshot, hatch, replacementPreview, replacePet, rename, linkVerifiedSocialIdentity, recordTelegramMembership, unlinkSocialIdentity, verifiedSocialIdentity, ownerForVerifiedSocialIdentity, communityAccessForTelegramUser, recordRewardHolding, reconcileCanonicalAxoQuestAccess, ensureReferralCode, createPetShareCard, petShareCardByCode, recordReferralStart, webReferralPublic, webReferralWalletPreflight, recordWebReferralStart, recordWebReferralOnboardingAction, webReferralActivationPlan, activateWebReferral, webReferralView, reconcileCommunityReferralMilestones, communityReferralLeaderboard, adminReferralContest, setReferralContest, cancelReferralContest, referralRewardSetupRows, markReferralRewardRegistered, recordWebReferralPurchase, referralActivationPlan, activateReferralForTelegramUser, crewMissionSnapshotForTelegramUser, crewInviteForTelegramUser, createCrewRaid, createCommunityCrewRaidForTelegramUser, publishCommunityCrewRaidForTelegramUser, discardCommunityCrewRaidForTelegramUser, settleCrewRaidCreatorRewardsForTelegramUser, crewRaidCreatorRewardPlan, cancelCrewRaid, crewRaidById, claimCrewRaidContributionForTelegramUser, care, pet, equipItem, learnSkill, completeFirstTrail, completeCalibration, contribute, upgradeContractAlpha, claimHatchShare, claimDailySocialFeeding, claimDailyXEngagement, claimDailySocialCreatorContribution, missionControl, missionControlPreferences, updateProjectPreference, updateLiveStream, updateWatchlist, reactToMissionControlProject, claimMissionControlChest, claimCrewMilestones, leaderboard, communityHolderCandidates, communityCelebrations, alphaDashboard, alphaEpochProfile, epochRewardsBoard, epochRewardPool, setEpochRewardPool, confirmEpochResult, epochSettlementParticipants, recordEpochHoldingSnapshot, prepareEthEpochSettlement, ethEpochClaimProof, alphaProtocolSummary, reconcileAlphaProtocolPets, alphaProtocolWalletActions, alphaProtocolClaimProof, markAlphaProtocolWalletAction, alphaProtocolOutbox, markAlphaProtocolSafeAction, prepareAlphaSettlement, scoreAlphaCalls, sprintList, staffContext, staffDirectory, setStaffRole, setModerator, adminPetList, adminPetDetail, adminUpdatePet, adjustPlayerLedger, awardAlphaSpotlight, adjustAlphaXp, setAlphaMiningBlock, createSprint, launchSeasonZero, updateSprint, transitionSprint, finalizeSprint, intelligenceReport, resolveOutcome, briefing, telemetryReport, migrateStoredState, exportAccount, recordPetNftMint, recordPetNftUpdate, deleteAccount, runMaintenance, repositoryHealth: () => repository.health ? repository.health() : { kind: repository.kind }, protocolStore: repository.protocol, close: () => repository.close(), aggregateIntelligence: () => aggregateIntelligence(readState().contributions) };
+  return { snapshot, submitScoutRush: scoutRush.submit, hatch, replacementPreview, replacePet, rename, linkVerifiedSocialIdentity, recordTelegramMembership, unlinkSocialIdentity, verifiedSocialIdentity, ownerForVerifiedSocialIdentity, communityAccessForTelegramUser, recordRewardHolding, reconcileCanonicalAxoQuestAccess, ensureReferralCode, createPetShareCard, petShareCardByCode, recordReferralStart, webReferralPublic, webReferralWalletPreflight, recordWebReferralStart, recordWebReferralOnboardingAction, webReferralActivationPlan, activateWebReferral, webReferralView, reconcileCommunityReferralMilestones, communityReferralLeaderboard, adminReferralContest, setReferralContest, cancelReferralContest, referralRewardSetupRows, markReferralRewardRegistered, recordWebReferralPurchase, referralActivationPlan, activateReferralForTelegramUser, crewMissionSnapshotForTelegramUser, crewInviteForTelegramUser, createCrewRaid, createCommunityCrewRaidForTelegramUser, publishCommunityCrewRaidForTelegramUser, discardCommunityCrewRaidForTelegramUser, settleCrewRaidCreatorRewardsForTelegramUser, crewRaidCreatorRewardPlan, cancelCrewRaid, crewRaidById, claimCrewRaidContributionForTelegramUser, care, pet, equipItem, learnSkill, completeFirstTrail, completeCalibration, contribute, upgradeContractAlpha, claimHatchShare, claimDailySocialFeeding, claimDailyXEngagement, claimDailySocialCreatorContribution, missionControl, missionControlPreferences, updateProjectPreference, updateLiveStream, updateWatchlist, reactToMissionControlProject, claimMissionControlChest, claimCrewMilestones, leaderboard, communityHolderCandidates, communityCelebrations, alphaDashboard, alphaEpochProfile, epochRewardsBoard, epochRewardPool, setEpochRewardPool, confirmEpochResult, epochSettlementParticipants, recordEpochHoldingSnapshot, prepareEthEpochSettlement, ethEpochClaimProof, alphaProtocolSummary, reconcileAlphaProtocolPets, alphaProtocolWalletActions, alphaProtocolClaimProof, markAlphaProtocolWalletAction, alphaProtocolOutbox, markAlphaProtocolSafeAction, prepareAlphaSettlement, scoreAlphaCalls, sprintList, staffContext, staffDirectory, setStaffRole, setModerator, adminPetList, adminPetDetail, adminUpdatePet, adjustPlayerLedger, awardAlphaSpotlight, adjustAlphaXp, setAlphaMiningBlock, createSprint, launchSeasonZero, updateSprint, transitionSprint, finalizeSprint, intelligenceReport, resolveOutcome, briefing, telemetryReport, migrateStoredState, exportAccount, recordPetNftMint, recordPetNftUpdate, deleteAccount, runMaintenance, repositoryHealth: () => repository.health ? repository.health() : { kind: repository.kind }, protocolStore: repository.protocol, close: () => repository.close(), aggregateIntelligence: () => aggregateIntelligence(readState().contributions) };
 }
 
 module.exports = { SCHEMA_VERSION, ABILITIES, TASKS, ROUTES, SPECIALTY_ARCHETYPES, CARE_SOURCES, ITEM_SLOTS, LINEAGES, LINEAGE_CARE_TRAITS, LINEAGE_TRAIL_ITEMS, SKILL_TREE, LEVELS, PET_STAGES, GROWTH_FORMS, MAX_LEVEL, HATCH_SHARE_XP, DAILY_SOCIAL_FEEDING_XP, DAILY_PROMOTION_BONUS_XP, CONTRACT_DISCOVERY_XP, MULTICHAIN_CONTRACT_DISCOVERY_XP, CONTRACT_DISCOVERY_CORROBORATED_XP, CONTRACT_JUDGMENT_XP, CONTRACT_JUDGMENT_CORROBORATED_XP, PROJECT_HIGH_SCORE_MINIMUM, MISSION_CONTROL_DAILY_XP, CREW_MILESTONE_TIERS, CREW_MILESTONE_EVENT_TYPES, REFERRAL_WELCOME_XP, REFERRAL_SCOUT_XP, REFERRAL_WEEKLY_REWARD_CAP, REFERRAL_MINIMUM_PURCHASE_RAW, REFERRAL_REWARD_AMOUNT_RAW, RAID_DAILY_REWARD_CAP, RAID_DEFAULT_XP, COMMUNITY_RAID_CREATOR_XP, COMMUNITY_RAID_DEFAULT_GOAL, PET_HAPPINESS_GAIN, PET_HAPPINESS_COOLDOWN_MS, PET_MIN_TOUCH_MS, PET_PURR_HOLD_MS, FEEDING_COOLDOWN_MS, CONTRACT_ALPHA_SUBMISSIONS_PER_WALLET_DAY, ALPHA_CALL_HORIZONS, ALPHA_CALL_DISCLOSURES, ALPHA_CALL_HYPOTHETICAL_TRADE_USD, ALPHA_EPOCH_SETTLEMENT_BUFFER_MS, ALPHA_MINIMUM_OUTCOME_WINDOW_MS, SPRINT_MIN_DURATION_MS, SPRINT_MAX_DURATION_MS, SPRINT_MAX_BONUS_XP, createHatcheryEngine, buildTasks, currentLevel, currentStage, leadingAbility, specialtyArchetype, lineageCareTrait, publicCareState, validateContribution, validateAlphaCall, alphaOutcomeWindow, alphaPerformanceSafety, buildIntelligence, projectPulse, projectFidelity, projectQuestViews, isHighScoreProjectView, entityKey, normalizeXStatusUrl, normalizeTelegramPostUrl, normalizeSocialHandle, normalizeAxoRaidTarget, normalizeCommunityRaidTarget, normalizeRaidContribution, crewRaidStatus, lineageForSeed, xpFromEvent, sprintPointsFromEvent, communityReadiness, calibrationView, sprintStatus, resolveOutcomeInState, tokenSnapshot, communityProjectMarket, missionDeck, crewMilestonesView, telegramMembershipView, dailyContractQuestView, dailyXEngagementView, dailyPromotionQuestView, dailySocialCreatorMissionsView, playerLedgerView, participationGateView };

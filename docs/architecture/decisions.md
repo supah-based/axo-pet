@@ -179,3 +179,7 @@
 ## ADR-031 — Mainnet Solana mint discovery on the existing XP ledger
 
 The host verifies finalized Solana mint accounts and preserves case-sensitive network subjects. Ethereum-compatible contracts and Solana mints use one nomination writer, wallet quota and existing Epoch reward reason. Only the authoritative host may enable this feature on a signed snapshot. The read-only Pet preview and Arena never issue XP. See [AXO-026](runbooks/solana-contract-feeding.md).
+
+## ADR-032 — Scout Rush awards use the native Hatchery ledger
+
+Streams attests to a completed multiplayer score. The signed Hatchery route checks the wallet independently and computes the award under a dedicated off-chain reason. The same synchronous repository write records the Epoch credit and Pet XP. The original ledger supplies the replay key, daily limit and private receipt history, so a response lost after commit can be recovered without a second payout. A Hatchery operator must enable this at the existing host. The public preview and Arena retain no issuing authority. See [Scout Rush host integration](../runbooks/scout-rush.md).
