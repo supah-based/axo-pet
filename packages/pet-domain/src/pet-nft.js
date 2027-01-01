@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const sharp = require('sharp');
 const { ethers } = require('ethers');
+const { arenaMetadata } = require('./arena-identity');
 
 const DEFAULT_CATALOG_FILE = path.join(__dirname, '..', '..', 'assets', 'hatchery', 'nft-v4.3', 'trait-catalog-v4.3.json');
 const DEFAULT_ART_ROOT = path.join(__dirname, '..', '..', 'design-handoffs', 'AXO-PET-NFT-Sys');
@@ -414,6 +415,9 @@ function buildPetNftMetadata({
   artReleaseManifestSha256 = null,
   gear = [],
   imageVisual = null,
+  // Optional overlay supplied by engine.arenaForNft before issuing a new
+  // revision. Historic builds without it must remain byte-identical.
+  arena = null,
 }) {
   if (!/^ipfs:\/\/[a-zA-Z0-9/._-]+$/.test(String(imageUri || ''))) throw new Error('pet_nft_image_uri_invalid');
   if (previousMetadataUri !== null && !/^ipfs:\/\/[a-zA-Z0-9/._-]+$/.test(String(previousMetadataUri || ''))) {
@@ -455,6 +459,20 @@ function buildPetNftMetadata({
       attributes.push({ trait_type: `Arena · ${item.slotLabel} · ${stat}`, value, display_type: 'number' });
     }
   }
+  let character;
+  if (arena !== null) {
+    if (pet?.genesisId !== state.genesisId) throw new Error('arena_genesis_mismatch');
+    character = arenaMetadata(state.genesisId, arena);
+    attributes.push(
+      { trait_type: 'Arena Form', value: character.formName },
+      { trait_type: 'Birth Trait', value: character.traitName },
+      { trait_type: 'Birth Trait Rarity', value: character.traitRarity },
+      { trait_type: 'Arena Passive', value: character.passiveName },
+      { trait_type: 'Passive Rarity', value: character.passiveRarity },
+      { trait_type: 'Arena Style', value: character.styleName },
+      { trait_type: 'Style Rarity', value: character.styleRarity },
+    );
+  }
   return {
     name: `AXO PET: ${safeName}`,
     description: `${safeName} is a growing, soulbound ${state.lineage.label} on Robinhood Chain. Its base lineage never changes; its eight-layer scene evolves deterministically with authoritative Hatchery levels through level 10. Scene rarity is cosmetic and every tool-shaped trait carries AXO degen lore, not financial utility.`,
@@ -463,6 +481,7 @@ function buildPetNftMetadata({
     attributes,
     properties: {
       schema: 'AXO_SOUL_PET_METADATA_V4_3',
+      ...(character ? { arena: character } : {}),
       category: 'AXO PET',
       chainId: CONTRACT_CHAIN_ID,
       catalogId: state.catalogId,

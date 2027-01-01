@@ -5,11 +5,11 @@ const net = require('node:net');
 const config = require('../config');
 const { readJson } = require('../lib/state-store');
 const { createHatcheryStateRepository } = require('./state-repository');
+const arenaIdentity = require('./arena-identity');
 const { sanitizeProjectEnrichment } = require('./project-enrichment');
 const { buildAlphaDashboard, contributionBaseXp, epochWindow } = require('./alpha-dashboard');
 const {
   petBindAction,
-  petReplaceAction,
   intelCommitAction,
   intelCommitCalldata,
   rewardClaimCalldata,
@@ -1001,7 +1001,7 @@ function defaultPet(ownerAddress, nowIso, name = 'Little AXO') {
     vitals: { happiness: 78, energy: 82, curiosity: 15, bond: 5 }, abilities: Object.fromEntries(Object.keys(ABILITIES).map((ability) => [ability, 1])),
     skills: [], inventory: [{ id: 'crystal_compass', name: 'Crystal Compass', rarity: 'GENESIS', slot: 'tool', bonus: { crawler: 1 } }],
     equipped: { tool: 'crystal_compass', charm: null, habitat: null }, lastCareAt: nowIso, lastDecayAt: nowIso, lastEnergyDecayAt: nowIso, lastHappinessDecayAt: nowIso, lastReply: companionReply('hatch'),
-    nft: { status: 'OFFCHAIN_WALLET_BOUND', chainId: 4663, contractAddress: null, tokenId: null, ownerAddress, transferableTraits: ['appearanceSeed', 'lineageId', 'evolution', 'skills', 'items'], nonTransferableTraits: ['contributorTrust', 'submissionHistory', 'toolAccess'] },
+    nft: { status: 'OFFCHAIN_WALLET_BOUND', chainId: 4663, contractAddress: null, tokenId: null, ownerAddress, transferableTraits: [], nonTransferableTraits: ['petIdentity', 'appearanceSeed', 'lineageId', 'evolution', 'contributorTrust', 'submissionHistory', 'toolAccess', 'xp', 'rewards'] },
   };
 }
 function defaultPlayer(ownerAddress, nowIso, name) {
@@ -1281,6 +1281,7 @@ function normalizePlayerState(player, owner) {
     pet: {
       ...base.pet,
       ...(player.pet || {}),
+      genesisId: player.pet?.genesisId || null,
       lineageId: player.pet?.lineageId || 'emerald_sprout',
       skills: player.pet?.skills || [],
       inventory,
@@ -1289,9 +1290,10 @@ function normalizePlayerState(player, owner) {
         ...base.pet.nft,
         ...(player.pet?.nft || {}),
         ownerAddress: owner,
-        transferableTraits: player.pet?.nft?.status === 'MINTED_SOULBOUND'
-          ? ['gear']
-          : [...new Set([...(player.pet?.nft?.transferableTraits || base.pet.nft.transferableTraits), 'lineageId'])],
+        transferableTraits: player.pet?.nft?.status === 'MINTED_SOULBOUND' ? ['gear'] : [],
+        nonTransferableTraits: player.pet?.nft?.status === 'MINTED_SOULBOUND'
+          ? player.pet.nft.nonTransferableTraits || base.pet.nft.nonTransferableTraits
+          : base.pet.nft.nonTransferableTraits,
       },
     },
   };
@@ -1347,7 +1349,7 @@ function migrateState(raw) {
     if (!owner) { next.legacyPlayers[oldId] = { ...player, legacyReason: 'ANONYMOUS_IDENTITY_NOT_ELIGIBLE' }; continue; }
     ownerByOldId.set(oldId, owner);
     const migrated = { ...player, id: owner, ownerAddress: owner, walletVerified: true };
-    migrated.pet = { ...defaultPet(owner, player.createdAt || new Date().toISOString()), ...player.pet, lineageId: player.pet?.lineageId || 'emerald_sprout', skills: player.pet?.skills || [], nft: { ...defaultPet(owner, player.createdAt || new Date().toISOString()).nft, ...(player.pet?.nft || {}), ownerAddress } };
+    migrated.pet = { ...defaultPet(owner, player.createdAt || new Date().toISOString()), ...player.pet, genesisId: player.pet?.genesisId || null, lineageId: player.pet?.lineageId || 'emerald_sprout', skills: player.pet?.skills || [], nft: { ...defaultPet(owner, player.createdAt || new Date().toISOString()).nft, ...(player.pet?.nft || {}), ownerAddress: owner } };
     if (currentLevel(migrated.pet.xp) < 10) migrated.pet.lastReply = companionReply('idle');
     next.players[owner] = migrated;
   }
@@ -2968,7 +2970,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   const configuredAdmins = new Set(adminWallets.map(normalizeAddress).filter(Boolean));
   const configuredModerators = new Set(moderatorWallets.map(normalizeAddress).filter(Boolean));
   const repository = createHatcheryStateRepository({ databaseFile, stateFile, defaultState, migrateState, now });
-  function readState() { return repository.read(); }
+  function readState() { return arenaIdentity.initialize(repository.read()); }
   function saveState(state, options) { state.schemaVersion = SCHEMA_VERSION; repository.write(state, options); }
   function staffRoleInState(state, address) {
     const owner = normalizeAddress(address); if (!owner) return 'USER';
@@ -3289,11 +3291,25 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function snapshot(address) {
     const owner = requireAddress(address); const state = readState(); const player = state.players[owner];
-    if (!player) return { hatched: false, wallet: { address: owner, verified: true }, hatchPreview: { level: 1, stage: LEVELS[0].name, skillPoints: 1, maxLevel: MAX_LEVEL, speechUnlockLevel: 10, lineageCount: LINEAGES.length, lineageAssignment: 'DETERMINISTIC_WALLET_SEED' }, skillTree: { routes: ROUTES, nodes: Object.entries(SKILL_TREE).map(([id, node]) => ({ id, ...node })) }, policies: { walletBound: true, communityInput: 'PRIORITY_SIGNAL_ONLY', machineSafetyOverride: false, contributorTrustTransferable: false } };
+    if (!player) {
+      const pending = pendingReferralPlayer(state, owner).player;
+      return {
+        hatched: false,
+        enrollment: arenaIdentity.enrollment(state, owner, pending),
+        socialIdentities: publicSocialIdentities(pending),
+        wallet: { address: owner, verified: true },
+        hatchPreview: { arenaIdentityRequired: true, level: 1, stage: LEVELS[0].name, skillPoints: 1, maxLevel: MAX_LEVEL, speechUnlockLevel: 10, lineageCount: LINEAGES.length, lineageAssignment: 'DETERMINISTIC_WALLET_SEED' },
+        skillTree: { routes: ROUTES, nodes: Object.entries(SKILL_TREE).map(([id, node]) => ({ id, ...node })) },
+        policies: { walletBound: true, communityInput: 'PRIORITY_SIGNAL_ONLY', machineSafetyOverride: false, contributorTrustTransferable: false },
+      };
+    }
     const radar = readJson(radarFile, {}); const completedToday = new Set(state.contributions.filter((item) => item.playerId === owner && item.day === isoDay(now())).map((item) => item.taskId));
+    const profile = publicPlayer(player, state.contributions, now(), radar, { passportRequired: participationIdentityRequired, socialRewardMissionsActive });
+    const arena = arenaIdentity.snapshot(state, owner);
     return {
       hatched: true,
-      ...publicPlayer(player, state.contributions, now(), radar, { passportRequired: participationIdentityRequired, socialRewardMissionsActive }),
+      ...profile,
+      pet: { ...profile.pet, arena },
       rewardHolding: rewardHoldingView(player),
       ledger: playerLedgerView(state, player, { nowMs: now() }),
       dailyContractQuest: dailyContractQuestView(state, player, now(), { onboardingAddress: canonicalAxoAddress }),
@@ -3328,7 +3344,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
         machineSafetyOverride: false,
         projectQuestSafetyGate: 'SAFE_PASSAGE_SCREENED_NOT_ENDORSED',
         projectHeatIsSafety: false,
-        nftReady: true,
+        nftReady: player.pet.nft?.status === 'MINTED_SOULBOUND' || Boolean(arena?.identityVerified && arena.locked),
         contributorTrustTransferable: false,
         minimumConsensus: CONSENSUS_MINIMUM,
         minimumDiverseWallets: CONSENSUS_DIVERSITY_MINIMUM,
@@ -3339,23 +3355,23 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     const owner = requireAddress(address); const state = readState(); if (state.players[owner]) throw new Error('pet_already_hatched');
     if (state.soulboundPetTombstones?.[owner]) throw new Error('soulbound_pet_wallet_already_bound');
     const cleanName = safeText(name || 'Little AXO', 20); if (cleanName.length < 2) throw new Error('pet_name_too_short');
-    const nowIso = new Date(now()).toISOString(); state.players[owner] = defaultPlayer(owner, nowIso, cleanName);
+    const nowIso = new Date(now()).toISOString(); const player = defaultPlayer(owner, nowIso, cleanName);
     state.crewMissions = normalizeCrewMissions(state.crewMissions);
     const pendingReferral = pendingReferralPlayer(state, owner);
-    if (pendingReferral) {
-      const pendingIdentities = pendingReferral.onboarding.pendingSocialIdentities || {};
-      state.players[owner].social.identities = {
-        x: pendingIdentities.x ? { ...pendingIdentities.x } : null,
-        telegram: pendingIdentities.telegram ? { ...pendingIdentities.telegram } : null,
-      };
-      if (pendingReferral.onboarding.pendingTelegramMembership) {
-        state.players[owner].social.telegramMembership = { ...pendingReferral.onboarding.pendingTelegramMembership };
-      }
-      pendingReferral.onboarding.petHatchedAt = nowIso;
-      pendingReferral.onboarding.pendingSocialIdentities = { x: null, telegram: null };
-      pendingReferral.onboarding.pendingTelegramMembership = null;
-      appendReferralOnboardingEvent(state, pendingReferral.start, 'PET_HATCHED', nowIso);
+    const pendingIdentities = pendingReferral.onboarding.pendingSocialIdentities || {};
+    player.social.identities = {
+      x: pendingIdentities.x ? { ...pendingIdentities.x } : null,
+      telegram: pendingIdentities.telegram ? { ...pendingIdentities.telegram } : null,
+    };
+    if (pendingReferral.onboarding.pendingTelegramMembership) {
+      player.social.telegramMembership = { ...pendingReferral.onboarding.pendingTelegramMembership };
     }
+    arenaIdentity.enroll(state, owner, player);
+    state.players[owner] = player;
+    pendingReferral.onboarding.petHatchedAt = nowIso;
+    pendingReferral.onboarding.pendingSocialIdentities = { x: null, telegram: null };
+    pendingReferral.onboarding.pendingTelegramMembership = null;
+    if (pendingReferral.start) appendReferralOnboardingEvent(state, pendingReferral.start, 'PET_HATCHED', nowIso);
     const storedPreferences = state.walletPreferences?.[owner];
     if (storedPreferences) {
       state.players[owner].missionControl.favorites = storedPreferences.favorites || [];
@@ -3367,62 +3383,29 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     const evidenceHash = `0x${crypto.createHash('sha256').update(JSON.stringify({ type: 'PET_HATCHED', owner, genesisId, at: nowIso })).digest('hex')}`;
     saveState(state, { protocolActions: [petBindAction({ wallet: owner, genesisId, evidenceHash })] }); return snapshot(owner);
   }
-  function replacementPreview(address, name) {
-    const { owner, player } = requirePlayer(address); const cleanName = safeText(name || 'Little AXO', 20);
-    if (cleanName.length < 2) throw new Error('pet_name_too_short');
-    return {
-      ownerAddress: owner,
-      current: { genesisId: player.pet.genesisId, name: player.pet.name, level: currentLevel(player.pet.xp), lineage: lineageDefinition(player.pet.lineageId).label },
-      replacement: { name: cleanName },
-      destructive: true,
-    };
+  // Legacy callbacks stay fail-closed. No player may purchase a reroll by
+  // discarding a pet, even if it has no onchain token yet.
+  function replacementPreview() { throw new Error('arena_pet_replacement_disabled'); }
+  function replacePet() { throw new Error('arena_pet_replacement_disabled'); }
+
+  function chooseArenaForm(address, input) {
+    const owner = requireAddress(address); const state = readState(); const player = state.players[owner];
+    if (!player) throw new Error('pet_not_hatched');
+    requireGameplayAccess(player);
+    if (!input || typeof input !== 'object' || Array.isArray(input)
+      || !Object.hasOwn(input, 'form') || Object.keys(input).length !== 1) throw new Error('arena_form_invalid');
+    arenaIdentity.choose(state, owner, input.form);
+    player.updatedAt = new Date(now()).toISOString();
+    recordEvent(state, 'ARENA_FORM_SELECTED', owner, { form: input.form }, player.updatedAt);
+    saveState(state);
+    return snapshot(owner);
   }
-  function replacePet(address, { expectedGenesisId, name } = {}) {
-    const owner = requireAddress(address); const state = readState(); const previous = state.players[owner];
-    if (!previous) throw new Error('pet_not_hatched');
-    requireGameplayAccess(previous);
-    if (previous.pet.nft?.status === 'MINTED_SOULBOUND') throw new Error('soulbound_pet_replacement_disabled');
-    if (!expectedGenesisId || previous.pet.genesisId !== expectedGenesisId) throw new Error('pet_replacement_stale');
-    const cleanName = safeText(name || 'Little AXO', 20); if (cleanName.length < 2) throw new Error('pet_name_too_short');
-    const nowIso = new Date(now()).toISOString();
-    const excludedOpenRewardEntries = excludeOpenPetRewards(state, { petGenesisId: previous.pet.genesisId, displayEpochId: epochWindow(now()).id });
-    let cancelledPendingXp = 0;
-    for (const contribution of state.contributions.filter((item) => item.playerId === owner && !item.outcomeSettledAt)) {
-      contribution.petRewardEligible = false;
-      contribution.petRewardClosedAt = nowIso;
-      if (Number(contribution.xp?.pending || 0) <= 0) continue;
-      cancelledPendingXp += Number(contribution.xp.pending || 0);
-      contribution.xp = { ...contribution.xp, pending: 0, settled: true, settledAt: nowIso, settlement: 'PET_REPLACED_PENDING_XP_CANCELLED' };
-    }
-    const replacement = defaultPlayer(owner, nowIso, cleanName);
-    replacement.createdAt = previous.createdAt || nowIso;
-    replacement.reputation = normalizeReputation(previous.reputation);
-    replacement.identity = { ...replacement.identity, ...(previous.identity || {}) };
-    replacement.moderation = {
-      ...replacement.moderation,
-      ...(previous.moderation || {}),
-      alphaMining: { ...replacement.moderation.alphaMining, ...(previous.moderation?.alphaMining || {}) },
-    };
-    replacement.social.identities = { ...replacement.social.identities, ...(previous.social?.identities || {}) };
-    replacement.crew = {
-      ...replacement.crew,
-      referralCode: previous.crew?.referralCode || null,
-      activatedReferrals: Number(previous.crew?.activatedReferrals || 0),
-    };
-    replacement.missionControl = { ...replacement.missionControl, ...(previous.missionControl || {}), watchlist: previous.missionControl?.watchlist || [], dailyClaims: previous.missionControl?.dailyClaims || {}, projectReactions: previous.missionControl?.projectReactions || {} };
-    replacement.replacementCount = Number(previous.replacementCount || 0) + 1;
-    state.players[owner] = replacement;
-    recordEvent(state, 'PET_DELETED_AND_REPLACED', owner, {
-      deletedGenesisId: previous.pet.genesisId,
-      newGenesisId: replacement.pet.genesisId,
-      replacementCount: replacement.replacementCount,
-      cancelledPendingXp,
-      excludedOpenRewardEntries,
-      humanReputationPreserved: true,
-    }, nowIso);
-    const replacementEvidenceHash = `0x${crypto.createHash('sha256').update(JSON.stringify({ type: 'PET_REPLACED', owner, oldGenesisId: previous.pet.genesisId, newGenesisId: replacement.pet.genesisId, at: nowIso })).digest('hex')}`;
-    saveState(state, { protocolActions: [petReplaceAction({ wallet: owner, oldGenesisId: previous.pet.genesisId, newGenesisId: replacement.pet.genesisId, evidenceHash: replacementEvidenceHash })] });
-    return { ...snapshot(owner), result: { deletedGenesisId: previous.pet.genesisId, newGenesisId: replacement.pet.genesisId, cancelledPendingXp, excludedOpenRewardEntries, humanReputationPreserved: true } };
+
+  function arenaForNft(address) {
+    const owner = requireAddress(address); const state = readState(); const player = state.players[owner];
+    if (!player) throw new Error('pet_not_hatched');
+    requireGameplayAccess(player);
+    return arenaIdentity.requireEnrollment(state, owner);
   }
   function rename(address, name) {
     const { state, player } = requirePlayer(address); const cleanName = safeText(name, 20); if (cleanName.length < 2) throw new Error('pet_name_too_short');
@@ -3432,7 +3415,6 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   function linkVerifiedSocialIdentity(address, platform, identity = {}) {
     const owner = requireAddress(address); const state = readState(); state.crewMissions = normalizeCrewMissions(state.crewMissions); const player = state.players[owner] || null;
     const pending = player ? null : pendingReferralPlayer(state, owner);
-    if (!player && !pending) throw new Error('pet_not_hatched');
     const cleanPlatform = safeText(platform, 20).toLowerCase(); if (!['x', 'telegram'].includes(cleanPlatform)) throw new Error('social_identity_platform_invalid');
     const rawHandle = safeText(identity.handle, 120); const handle = rawHandle ? normalizeSocialHandle(rawHandle, cleanPlatform) : null; const providerUserId = safeText(identity.providerUserId, 80);
     const verifiedAtMs = Date.parse(identity.verifiedAt || ''); const currentMs = now();
@@ -3460,6 +3442,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     }
     const linkedAt = new Date(currentMs).toISOString();
     const verifiedIdentityRecord = { handle, providerUserId, displayName: safeText(identity.displayName, 80) || null, avatarUrl: normalizeSocialAvatarUrl(identity.avatarUrl), accountCreatedAt: identity.accountCreatedAt || null, providerVerified: identity.providerVerified === true, linkedAt, verifiedAt: linkedAt, verification: 'PLATFORM_VERIFIED' };
+    arenaIdentity.reserveSocialLink(state, owner, cleanPlatform, verifiedIdentityRecord);
     if (player) {
       player.social ||= {}; player.social.identities ||= { x: null, telegram: null };
       player.social.identities[cleanPlatform] = verifiedIdentityRecord;
@@ -3493,7 +3476,6 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     state.crewMissions = normalizeCrewMissions(state.crewMissions);
     const player = state.players[owner] || null;
     const pending = player ? null : pendingReferralPlayer(state, owner);
-    if (!player && !pending) throw new Error('pet_not_hatched');
     const identityHolder = player || pending.player;
     const recordedAtMs = now();
     const normalized = normalizeTelegramMembershipReceipt(identityHolder, receipt, recordedAtMs);
@@ -3547,7 +3529,6 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     state.crewMissions = normalizeCrewMissions(state.crewMissions);
     const player = state.players[owner] || null;
     const pending = player ? null : pendingReferralPlayer(state, owner);
-    if (!player && !pending) throw new Error('pet_not_hatched');
     const identityHolder = player || pending.player;
     const cleanPlatform = safeText(platform, 20).toLowerCase();
     if (!['x', 'telegram'].includes(cleanPlatform)) throw new Error('social_identity_platform_invalid');
@@ -3567,7 +3548,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
         pending.onboarding.telegramMembershipVerifiedAt = null;
         pending.onboarding.telegramConnectedAt = null;
       } else pending.onboarding.xConnectedAt = null;
-      appendReferralOnboardingEvent(state, pending.start, `${cleanPlatform.toUpperCase()}_DISCONNECTED`, disconnectedAt);
+      if (pending.start) appendReferralOnboardingEvent(state, pending.start, `${cleanPlatform.toUpperCase()}_DISCONNECTED`, disconnectedAt);
     }
     recordEvent(state, 'SOCIAL_IDENTITY_DISCONNECTED', owner, { platform: cleanPlatform, previousVerification: previous.verification || 'LEGACY_UNVERIFIED', pendingPet: !player }, disconnectedAt); saveState(state);
     return player
@@ -3591,7 +3572,11 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       const identity = candidate.social?.identities?.[cleanPlatform];
       return identity?.verification === 'PLATFORM_VERIFIED' && identity.providerUserId === cleanProviderUserId;
     });
-    return player?.ownerAddress || referralPendingIdentityOwner(state, cleanPlatform, cleanProviderUserId);
+    const pending = Object.entries(state.arenaIdentity.pending).find(([, record]) => {
+      const identity = record.pendingSocialIdentities?.[cleanPlatform];
+      return identity?.verification === 'PLATFORM_VERIFIED' && identity.providerUserId === cleanProviderUserId;
+    });
+    return player?.ownerAddress || pending?.[0] || referralPendingIdentityOwner(state, cleanPlatform, cleanProviderUserId);
   }
   function communityAccessForTelegramUser(providerUserId) {
     const cleanProviderUserId = safeText(providerUserId, 80);
@@ -3945,10 +3930,21 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function pendingReferralPlayer(state, owner) {
     const start = activeWebReferralStart(state, owner);
-    if (!start) return null;
-    const receipt = ensureReferralPathReceipt(state, start);
-    const onboarding = normalizeReferralPathOnboarding(receipt.onboarding);
-    receipt.onboarding = onboarding;
+    // Verified callbacks for first-time wallets also work without a referral.
+    // Move the existing private passport into the referral path if one begins.
+    const pending = state.arenaIdentity.pending;
+    const receipt = start ? ensureReferralPathReceipt(state, start) : null;
+    const onboarding = normalizeReferralPathOnboarding(receipt?.onboarding || pending[owner]);
+    if (receipt) {
+      if (pending[owner]) {
+        onboarding.pendingSocialIdentities = pending[owner].pendingSocialIdentities;
+        onboarding.pendingTelegramMembership = pending[owner].pendingTelegramMembership;
+        delete pending[owner];
+      }
+      receipt.onboarding = onboarding;
+    } else {
+      pending[owner] = onboarding;
+    }
     return {
       start,
       receipt,
@@ -9417,6 +9413,8 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       if (String(player.pet.nft.transactionHash).toLowerCase() === String(receipt.transactionHash).toLowerCase()) return snapshot(owner);
       throw new Error('pet_nft_already_minted');
     }
+    requireGameplayAccess(player);
+    arenaIdentity.requireEnrollment(state, owner);
     const recordedAt = new Date(now()).toISOString();
     player.pet.nft = {
       ...player.pet.nft,
@@ -9782,7 +9780,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       .sort((a, b) => String(a.occurredAt).localeCompare(String(b.occurredAt)) || a.id.localeCompare(b.id))
       .slice(0, boundedLimit);
   }
-  return { snapshot, hatch, replacementPreview, replacePet, rename, linkVerifiedSocialIdentity, recordTelegramMembership, unlinkSocialIdentity, verifiedSocialIdentity, ownerForVerifiedSocialIdentity, communityAccessForTelegramUser, recordRewardHolding, reconcileCanonicalAxoQuestAccess, ensureReferralCode, createPetShareCard, petShareCardByCode, recordReferralStart, webReferralPublic, webReferralWalletPreflight, recordWebReferralStart, recordWebReferralOnboardingAction, webReferralActivationPlan, activateWebReferral, webReferralView, reconcileCommunityReferralMilestones, communityReferralLeaderboard, adminReferralContest, setReferralContest, cancelReferralContest, referralRewardSetupRows, markReferralRewardRegistered, recordWebReferralPurchase, referralActivationPlan, activateReferralForTelegramUser, crewMissionSnapshotForTelegramUser, crewInviteForTelegramUser, createCrewRaid, createCommunityCrewRaidForTelegramUser, publishCommunityCrewRaidForTelegramUser, discardCommunityCrewRaidForTelegramUser, settleCrewRaidCreatorRewardsForTelegramUser, crewRaidCreatorRewardPlan, cancelCrewRaid, crewRaidById, claimCrewRaidContributionForTelegramUser, care, pet, equipItem, learnSkill, completeFirstTrail, completeCalibration, contribute, upgradeContractAlpha, claimHatchShare, claimDailySocialFeeding, claimDailyXEngagement, claimDailySocialCreatorContribution, missionControl, missionControlPreferences, updateProjectPreference, updateLiveStream, updateWatchlist, reactToMissionControlProject, claimMissionControlChest, claimCrewMilestones, leaderboard, communityHolderCandidates, communityCelebrations, alphaDashboard, alphaEpochProfile, epochRewardsBoard, epochRewardPool, setEpochRewardPool, confirmEpochResult, epochSettlementParticipants, recordEpochHoldingSnapshot, prepareEthEpochSettlement, ethEpochClaimProof, alphaProtocolSummary, reconcileAlphaProtocolPets, alphaProtocolWalletActions, alphaProtocolClaimProof, markAlphaProtocolWalletAction, alphaProtocolOutbox, markAlphaProtocolSafeAction, prepareAlphaSettlement, scoreAlphaCalls, sprintList, staffContext, staffDirectory, setStaffRole, setModerator, adminPetList, adminPetDetail, adminUpdatePet, adjustPlayerLedger, awardAlphaSpotlight, adjustAlphaXp, setAlphaMiningBlock, createSprint, launchSeasonZero, updateSprint, transitionSprint, finalizeSprint, intelligenceReport, resolveOutcome, briefing, telemetryReport, migrateStoredState, exportAccount, recordPetNftMint, recordPetNftUpdate, deleteAccount, runMaintenance, repositoryHealth: () => repository.health ? repository.health() : { kind: repository.kind }, protocolStore: repository.protocol, close: () => repository.close(), aggregateIntelligence: () => aggregateIntelligence(readState().contributions) };
+  return { snapshot, hatch, chooseArenaForm, arenaForNft, replacementPreview, replacePet, rename, linkVerifiedSocialIdentity, recordTelegramMembership, unlinkSocialIdentity, verifiedSocialIdentity, ownerForVerifiedSocialIdentity, communityAccessForTelegramUser, recordRewardHolding, reconcileCanonicalAxoQuestAccess, ensureReferralCode, createPetShareCard, petShareCardByCode, recordReferralStart, webReferralPublic, webReferralWalletPreflight, recordWebReferralStart, recordWebReferralOnboardingAction, webReferralActivationPlan, activateWebReferral, webReferralView, reconcileCommunityReferralMilestones, communityReferralLeaderboard, adminReferralContest, setReferralContest, cancelReferralContest, referralRewardSetupRows, markReferralRewardRegistered, recordWebReferralPurchase, referralActivationPlan, activateReferralForTelegramUser, crewMissionSnapshotForTelegramUser, crewInviteForTelegramUser, createCrewRaid, createCommunityCrewRaidForTelegramUser, publishCommunityCrewRaidForTelegramUser, discardCommunityCrewRaidForTelegramUser, settleCrewRaidCreatorRewardsForTelegramUser, crewRaidCreatorRewardPlan, cancelCrewRaid, crewRaidById, claimCrewRaidContributionForTelegramUser, care, pet, equipItem, learnSkill, completeFirstTrail, completeCalibration, contribute, upgradeContractAlpha, claimHatchShare, claimDailySocialFeeding, claimDailyXEngagement, claimDailySocialCreatorContribution, missionControl, missionControlPreferences, updateProjectPreference, updateLiveStream, updateWatchlist, reactToMissionControlProject, claimMissionControlChest, claimCrewMilestones, leaderboard, communityHolderCandidates, communityCelebrations, alphaDashboard, alphaEpochProfile, epochRewardsBoard, epochRewardPool, setEpochRewardPool, confirmEpochResult, epochSettlementParticipants, recordEpochHoldingSnapshot, prepareEthEpochSettlement, ethEpochClaimProof, alphaProtocolSummary, reconcileAlphaProtocolPets, alphaProtocolWalletActions, alphaProtocolClaimProof, markAlphaProtocolWalletAction, alphaProtocolOutbox, markAlphaProtocolSafeAction, prepareAlphaSettlement, scoreAlphaCalls, sprintList, staffContext, staffDirectory, setStaffRole, setModerator, adminPetList, adminPetDetail, adminUpdatePet, adjustPlayerLedger, awardAlphaSpotlight, adjustAlphaXp, setAlphaMiningBlock, createSprint, launchSeasonZero, updateSprint, transitionSprint, finalizeSprint, intelligenceReport, resolveOutcome, briefing, telemetryReport, migrateStoredState, exportAccount, recordPetNftMint, recordPetNftUpdate, deleteAccount, runMaintenance, repositoryHealth: () => repository.health ? repository.health() : { kind: repository.kind }, protocolStore: repository.protocol, close: () => repository.close(), aggregateIntelligence: () => aggregateIntelligence(readState().contributions) };
 }
 
 module.exports = { SCHEMA_VERSION, ABILITIES, TASKS, ROUTES, SPECIALTY_ARCHETYPES, CARE_SOURCES, ITEM_SLOTS, LINEAGES, LINEAGE_CARE_TRAITS, LINEAGE_TRAIL_ITEMS, SKILL_TREE, LEVELS, PET_STAGES, GROWTH_FORMS, MAX_LEVEL, HATCH_SHARE_XP, DAILY_SOCIAL_FEEDING_XP, DAILY_PROMOTION_BONUS_XP, CONTRACT_DISCOVERY_XP, MULTICHAIN_CONTRACT_DISCOVERY_XP, CONTRACT_DISCOVERY_CORROBORATED_XP, CONTRACT_JUDGMENT_XP, CONTRACT_JUDGMENT_CORROBORATED_XP, PROJECT_HIGH_SCORE_MINIMUM, MISSION_CONTROL_DAILY_XP, CREW_MILESTONE_TIERS, CREW_MILESTONE_EVENT_TYPES, REFERRAL_WELCOME_XP, REFERRAL_SCOUT_XP, REFERRAL_WEEKLY_REWARD_CAP, REFERRAL_MINIMUM_PURCHASE_RAW, REFERRAL_REWARD_AMOUNT_RAW, RAID_DAILY_REWARD_CAP, RAID_DEFAULT_XP, COMMUNITY_RAID_CREATOR_XP, COMMUNITY_RAID_DEFAULT_GOAL, PET_HAPPINESS_GAIN, PET_HAPPINESS_COOLDOWN_MS, PET_MIN_TOUCH_MS, PET_PURR_HOLD_MS, FEEDING_COOLDOWN_MS, CONTRACT_ALPHA_SUBMISSIONS_PER_WALLET_DAY, ALPHA_CALL_HORIZONS, ALPHA_CALL_DISCLOSURES, ALPHA_CALL_HYPOTHETICAL_TRADE_USD, ALPHA_EPOCH_SETTLEMENT_BUFFER_MS, ALPHA_MINIMUM_OUTCOME_WINDOW_MS, SPRINT_MIN_DURATION_MS, SPRINT_MAX_DURATION_MS, SPRINT_MAX_BONUS_XP, createHatcheryEngine, buildTasks, currentLevel, currentStage, leadingAbility, specialtyArchetype, lineageCareTrait, publicCareState, validateContribution, validateAlphaCall, alphaOutcomeWindow, alphaPerformanceSafety, buildIntelligence, projectPulse, projectFidelity, projectQuestViews, isHighScoreProjectView, entityKey, normalizeXStatusUrl, normalizeTelegramPostUrl, normalizeSocialHandle, normalizeAxoRaidTarget, normalizeCommunityRaidTarget, normalizeRaidContribution, crewRaidStatus, lineageForSeed, xpFromEvent, sprintPointsFromEvent, communityReadiness, calibrationView, sprintStatus, resolveOutcomeInState, tokenSnapshot, communityProjectMarket, missionDeck, crewMilestonesView, telegramMembershipView, dailyContractQuestView, dailyXEngagementView, dailyPromotionQuestView, dailySocialCreatorMissionsView, playerLedgerView, participationGateView };
