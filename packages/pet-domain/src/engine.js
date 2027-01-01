@@ -1231,7 +1231,7 @@ function normalizePlayerState(player, owner) {
   const inventory = normalizeInventory(player.pet?.inventory || base.pet.inventory);
   const equipped = normalizeEquipped(inventory, { ...base.pet.equipped, ...(player.pet?.equipped || {}) });
   return {
-    ...base, ...player, id: owner, ownerAddress: owner, walletVerified: true,
+    ...base, ...player, id: owner, ownerAddress: owner, walletVerified: player.walletVerified === true,
     reputation: normalizeReputation(player.reputation),
     care: {
       ...base.care,
@@ -1348,7 +1348,7 @@ function migrateState(raw) {
     const owner = normalizeAddress(player.ownerAddress);
     if (!owner) { next.legacyPlayers[oldId] = { ...player, legacyReason: 'ANONYMOUS_IDENTITY_NOT_ELIGIBLE' }; continue; }
     ownerByOldId.set(oldId, owner);
-    const migrated = { ...player, id: owner, ownerAddress: owner, walletVerified: true };
+    const migrated = { ...player, id: owner, ownerAddress: owner, walletVerified: player.walletVerified === true };
     migrated.pet = { ...defaultPet(owner, player.createdAt || new Date().toISOString()), ...player.pet, genesisId: player.pet?.genesisId || null, lineageId: player.pet?.lineageId || 'emerald_sprout', skills: player.pet?.skills || [], nft: { ...defaultPet(owner, player.createdAt || new Date().toISOString()).nft, ...(player.pet?.nft || {}), ownerAddress: owner } };
     if (currentLevel(migrated.pet.xp) < 10) migrated.pet.lastReply = companionReply('idle');
     next.players[owner] = migrated;
@@ -1427,14 +1427,24 @@ function buildCrewExpedition(radar, contributions, nowMs = Date.now()) {
   const completed = nodes.filter((node) => node.completed).length;
   return { id: `${week}:${targetKey || 'awaiting-candidate'}`, week, title: candidate ? `${candidate.symbol} Crew Investigation` : 'Awaiting a live expedition target', candidate, nodes, completed, goal: nodes.length, contributors: targetKey ? new Set(contributions.filter((item) => (item.entityKey || entityKey(item.entity)) === targetKey).map((item) => item.playerId)).size : 0, status: !candidate ? 'WAITING_FOR_TARGET' : completed === nodes.length ? 'DOSSIER_READY' : 'IN_PROGRESS' };
 }
-function participationGateView(player, nowMs = Date.now()) {
+function verifiedPetPassport(state, player) {
+  const owner = normalizeAddress(player?.ownerAddress);
+  const enrolled = owner && state.players[owner];
+  return Boolean(enrolled && enrolled.walletVerified === true && player.walletVerified === true
+    && enrolled.moderation?.status !== 'SUSPENDED' && player.moderation?.status !== 'SUSPENDED'
+    && enrolled.pet.genesisId === player.pet.genesisId && arenaIdentity.snapshot(state, owner)?.identityVerified);
+}
+
+function participationGateView(player, nowMs = Date.now(), membershipRequired = true, verified = true) {
   const xConnected = player.social?.identities?.x?.verification === 'PLATFORM_VERIFIED';
   const telegramConnected = player.social?.identities?.telegram?.verification === 'PLATFORM_VERIFIED';
   const membership = telegramMembershipView(player, nowMs);
   const steps = [
     { id: 'x', label: 'Connect verified X', complete: xConnected },
     { id: 'telegram', label: 'Connect verified Telegram', complete: telegramConnected },
-    { id: 'membership', label: 'Join the official AXO Telegram', complete: membership.verified },
+    ...(xConnected && telegramConnected && (!verified || !player.walletVerified)
+      ? [{ id: 'ownership', label: 'Verify wallet and passport ownership', complete: false }] : []),
+    ...(membershipRequired ? [{ id: 'membership', label: 'Join the official AXO Telegram', complete: membership.verified }] : []),
   ];
   const missing = steps.filter((step) => !step.complete).map((step) => step.id);
   return {
@@ -1444,20 +1454,20 @@ function participationGateView(player, nowMs = Date.now()) {
     steps,
     missing,
     telegramMembership: membership,
-    connectUrl: '/profile#social-accounts',
+    connectUrl: '/social-passport',
     joinUrl: membership.joinUrl || AXO_COMMUNITY_CHAT_URL,
     policy: {
-      appliesTo: 'ALL_XP_BEARING_HATCHERY_AND_CREW_ACTIONS',
-      zeroXpPetTouchAllowed: true,
-      walletHatchAllowedBeforePassport: true,
+      appliesTo: 'ALL_PET_AND_CREW_ACTIONS',
+      zeroXpPetTouchAllowed: false,
+      walletHatchAllowedBeforePassport: false,
       historicalXpPreserved: true,
     },
   };
 }
 
-function onboardingView(player, radar = {}, nowMs = Date.now(), { passportRequired = true, socialRewardMissionsActive = false } = {}) {
+function onboardingView(player, radar = {}, nowMs = Date.now(), { passportRequired = true, verified = true, socialRewardMissionsActive = false } = {}) {
   const trail = player.onboarding?.firstTrail || {};
-  const passport = participationGateView(player, nowMs);
+  const passport = participationGateView(player, nowMs, passportRequired, verified);
   const trailSteps = [
     { id: 'care', label: 'Bond through play', complete: player.onboarding?.cared === true },
     { id: 'skill', label: 'Choose your first instinct', complete: player.onboarding?.skillChosen === true },
@@ -1467,7 +1477,7 @@ function onboardingView(player, radar = {}, nowMs = Date.now(), { passportRequir
   const instinctNodes = Object.entries(SKILL_TREE).filter(([, node]) => node.tier === 1).map(([id, node]) => ({ id, route: node.route, label: node.label, icon: node.icon, description: node.description, ability: node.ability, selected: (player.pet.skills || []).includes(id) }));
   const clue = firstTrailClue(radar, nowMs);
   const status = trail.completed ? 'COMPLETED' : !player.onboarding?.cared ? 'BOND' : !player.onboarding?.skillChosen ? 'INSTINCT' : clue ? 'CLUE' : 'WAITING_FOR_CLUE';
-  return { complete: (!passportRequired || passport.complete) && trailSteps.every((step) => step.complete), status, steps, trailSteps, passport: { ...passport, requiredForXp: passportRequired }, reward: 'Complete the Crew Passport, reach level 2, and earn a lineage item', instinctNodes, clue, result: trail.completed ? { xpAwarded: Number(trail.xpAwarded || 0), itemId: trail.itemId, completedAt: trail.completedAt } : null, policy: { trustClass: 'PROVISIONAL_TRAINING_LABEL', consensusEligible: false, affectsContributorTrust: false, affectsProductionRanking: false }, bonusQuest: socialQuestView(player, { active: socialRewardMissionsActive }) };
+  return { complete: passport.complete && trailSteps.every((step) => step.complete), status, steps, trailSteps, passport, reward: 'Complete the Crew Passport, reach level 2, and earn a lineage item', instinctNodes, clue, result: trail.completed ? { xpAwarded: Number(trail.xpAwarded || 0), itemId: trail.itemId, completedAt: trail.completedAt } : null, policy: { trustClass: 'PROVISIONAL_TRAINING_LABEL', consensusEligible: false, affectsContributorTrust: false, affectsProductionRanking: false }, bonusQuest: socialQuestView(player, { active: socialRewardMissionsActive }) };
 }
 function alphaPriceInput(value, field) {
   const text = String(value ?? '').trim();
@@ -2662,7 +2672,7 @@ function settleConsensusRewards(state, records, nowIso, queueReward = null) {
     const frozenContributionIds = new Set(finalization.contributionIds || []);
     for (const contribution of latestWalletVotes(scopedContributions, record.type, record.entity)) {
       if (contribution.xp?.settled || !frozenContributionIds.has(contribution.id) || contribution.consensusEligible !== true || contribution.verdict !== finalization.verdict) continue;
-      const player = state.players[contribution.playerId]; if (!player) continue;
+      const player = state.players[contribution.playerId]; if (!verifiedPetPassport(state, player)) continue;
       const released = Number(contribution.xp?.pending || 0);
       player.pet.xp += released; contribution.xp = { ...contribution.xp, pending: 0, released: Number(contribution.xp?.released || 0) + released, settled: true, settledAt: nowIso, settlement: 'COMMUNITY_CORROBORATED' };
       player.reputation.trust = clamp(Number(player.reputation.trust || 25) + 1, 0, 100);
@@ -2692,7 +2702,7 @@ function settleConsensusRewards(state, records, nowIso, queueReward = null) {
           .find((contribution) => !String(contribution.taskId || '').startsWith('project:'));
       const discoverer = discovery ? state.players[discovery.playerId] : null;
       const released = Number(discovery?.xp?.pending || 0);
-      if (discovery && discoverer && !discovery.xp?.settled && released > 0) {
+      if (discovery && verifiedPetPassport(state, discoverer) && !discovery.xp?.settled && released > 0) {
         discoverer.pet.xp += released;
         discovery.xp = { ...discovery.xp, pending: 0, released: Number(discovery.xp?.released || 0) + released, settled: true, settledAt: nowIso, settlement: 'CONTRACT_DISCOVERY_CORROBORATED' };
         recordEvent(state, 'CONTRACT_DISCOVERY_CORROBORATED', discoverer.id, { contributionId: discovery.id, xp: released, recordKey: record.key, finalizationId: finalization.id }, nowIso);
@@ -2721,16 +2731,21 @@ function resolveOutcomeInState(state, { type, entity, verdict, evidenceUrl, note
   if (!source) throw new Error('outcome_evidence_required');
   if (!evidenceDomain(source)) throw new Error('outcome_evidence_public_https_required');
   const existing = state.outcomes[key];
-  if (existing) {
-    if (existing.verdict === cleanVerdict && existing.evidenceUrl === source) return existing;
-    throw new Error('outcome_already_finalized');
-  }
-  const outcome = { id: crypto.randomUUID(), version: 1, finalized: true, immutable: true, key, type, entity: normalizeEntity(entity), entityKey: entityKey(entity), verdict: cleanVerdict, evidenceUrl: source, note: safeText(note, 500), resolvedAt: nowIso };
+  if (existing && (existing.verdict !== cleanVerdict || existing.evidenceUrl !== source)) throw new Error('outcome_already_finalized');
+  const outcome = existing || { id: crypto.randomUUID(), version: 1, finalized: true, immutable: true, key, type, entity: normalizeEntity(entity), entityKey: entityKey(entity), verdict: cleanVerdict, evidenceUrl: source, note: safeText(note, 500), resolvedAt: nowIso };
   state.outcomes[key] = outcome;
   for (const contribution of state.contributions.filter((item) => `${item.type}:${item.entityKey || entityKey(item.entity)}` === key && !item.outcomeSettledAt)) {
     const player = state.players[contribution.playerId]; if (!player) continue;
     const correct = contribution.verdict === cleanVerdict;
     const petRewardEligible = contribution.petRewardEligible !== false && (!contribution.petGenesisId || contribution.petGenesisId === player.pet.genesisId);
+    // An identical replay may settle just the entries held for reconnection.
+    // It may never grant a late submission against a known outcome.
+    if (existing && !contribution.passportSettlementHeld) continue;
+    if (correct && petRewardEligible && !verifiedPetPassport(state, player)) {
+      contribution.passportSettlementHeld = true;
+      continue;
+    }
+    delete contribution.passportSettlementHeld;
     const released = correct && petRewardEligible ? Number(contribution.xp?.pending || 0) + 4 : 0;
     const settlement = correct ? (petRewardEligible ? 'OUTCOME_CORRECT' : 'OUTCOME_CORRECT_PET_REWARD_EXPIRED') : 'OUTCOME_MISSED';
     player.pet.xp += released; contribution.xp = { ...contribution.xp, pending: 0, released: Number(contribution.xp?.released || 0) + released, settled: true, settledAt: nowIso, settlement };
@@ -2763,13 +2778,13 @@ function intelBrief(player, contributions) {
   const items = aggregateIntelligence(contributions).filter((item) => item.status === 'CORROBORATED').slice(0, 3).map(({ type, entity, consensusVerdict, contributors, averageConfidence, lastObservedAt }) => ({ type, entity, consensusVerdict, contributors, averageConfidence, lastObservedAt }));
   return { unlocked: true, speechMode: 'ROBINHOOD_INTELLIGENCE', message: items.length ? `I found ${items.length} independently corroborated community signal${items.length === 1 ? '' : 's'}. They are research priorities, not verified chain facts.` : 'My intelligence voice is awake, but no community claim has enough independent corroboration yet.', items };
 }
-function publicPlayer(player, contributions = [], nowMs = Date.now(), radar = {}, { passportRequired = true, socialRewardMissionsActive = false } = {}) {
+function publicPlayer(player, contributions = [], nowMs = Date.now(), radar = {}, { passportRequired = true, verified = true, socialRewardMissionsActive = false } = {}) {
   applyDecay(player, nowMs);
   const level = currentLevel(player.pet.xp); const stage = currentStage(player.pet.xp); const next = nextLevel(player.pet.xp); const specialty = leadingAbility(player.pet.abilities);
   const suspended = player.moderation?.status === 'SUSPENDED';
   const happy = !suspended && player.pet.vitals.happiness >= 70 && player.pet.vitals.energy >= 40 && player.pet.vitals.bond >= 12;
   const speechUnlocked = level >= 10;
-  const effects = equippedEffects(player); const onboarding = onboardingView(player, radar, nowMs, { passportRequired, socialRewardMissionsActive });
+  const effects = equippedEffects(player); const onboarding = onboardingView(player, radar, nowMs, { passportRequired, verified, socialRewardMissionsActive });
   const careTrait = lineageCareTrait(player.pet.lineageId); const archetype = specialtyArchetype(player);
   const inventory = normalizeInventory(player.pet.inventory); const equipped = normalizeEquipped(inventory, player.pet.equipped);
   const visual = { ...evolutionVisual(player), specialtyArchetype: archetype };
@@ -2987,15 +3002,46 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function requireAddress(value) { const address = normalizeAddress(value); if (!address) throw new Error('wallet_session_required'); return address; }
   function requirePlayer(address) { const owner = requireAddress(address); const state = readState(); const player = state.players[owner]; if (!player) throw new Error('pet_not_hatched'); applyDecay(player, now()); return { owner, state, player }; }
-  function requireGameplayAccess(player) {
+  // Trusted callers authenticate the actor separately. A verified wallet
+  // alone never grants gameplay, even when group membership is optional.
+  function requireGameplayAccess(player, state) {
     if (player?.moderation?.status === 'SUSPENDED') throw new Error('hatchery_account_suspended');
+    if (!verifiedPetPassport(state, player)) throw new Error('arena_passport_required');
     return player;
   }
-  function requireXpParticipation(player) {
-    requireGameplayAccess(player);
-    const gate = participationGateView(player, now());
-    if (participationIdentityRequired && !gate.complete) throw new Error('hatchery_crew_passport_required');
+  function requireXpParticipation(player, state = readState()) {
+    requireGameplayAccess(player, state);
+    const gate = participationGateView(player, now(), participationIdentityRequired);
+    if (!gate.complete) throw new Error('hatchery_crew_passport_required');
     return gate;
+  }
+  // Legacy records with no persisted wallet verification require an actual
+  // signed login. The resolver is supplied by the host, never by request JSON.
+  async function restorePetWallet(signedSession) {
+    const verify = protocolConfig.verifyPetWalletSession;
+    if (typeof verify !== 'function') throw new Error('wallet_session_required');
+    const session = await verify(signedSession);
+    if (session?.verified !== true) throw new Error('wallet_session_required');
+    const owner = requireAddress(session.address);
+    const state = readState();
+    const player = state.players[owner];
+    if (!player) throw new Error('pet_not_hatched');
+    if (!player.walletVerified) {
+      player.walletVerified = true;
+      player.updatedAt = new Date(now()).toISOString();
+      recordEvent(state, 'PET_WALLET_REVERIFIED', owner, {}, player.updatedAt);
+      saveState(state);
+    }
+    return snapshot(owner);
+  }
+  function requirePetAccess(address, { xp = false } = {}) {
+    const owner = requireAddress(address);
+    const state = readState();
+    const player = state.players[owner];
+    if (!player) throw new Error('pet_not_hatched');
+    if (xp) requireXpParticipation(player, state);
+    else requireGameplayAccess(player, state);
+    return { ownerAddress: owner, genesisId: player.pet.genesisId, identityVerified: true };
   }
   function crewProjectViews(state, ownerAddress = null, nowMs = now()) {
     return projectQuestViews(state, ownerAddress, nowMs, { pinnedAddress: canonicalAxoAddress })
@@ -3304,8 +3350,11 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       };
     }
     const radar = readJson(radarFile, {}); const completedToday = new Set(state.contributions.filter((item) => item.playerId === owner && item.day === isoDay(now())).map((item) => item.taskId));
-    const profile = publicPlayer(player, state.contributions, now(), radar, { passportRequired: participationIdentityRequired, socialRewardMissionsActive });
+    const profile = publicPlayer(player, state.contributions, now(), radar, { passportRequired: participationIdentityRequired, verified: verifiedPetPassport(state, player), socialRewardMissionsActive });
     const arena = arenaIdentity.snapshot(state, owner);
+    if (!arena?.identityVerified) {
+      profile.pet.toolPass = { active: false, label: 'SOCIAL PASSPORT REQUIRED', note: 'Verify your wallet, X and Telegram to play.', benefits: [] };
+    }
     return {
       hatched: true,
       ...profile,
@@ -3326,7 +3375,9 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       calibration: calibrationView(state, player, now()),
       policies: {
         walletBound: true,
-        crewPassportRequiredForXp: participationIdentityRequired,
+        crewPassportRequiredForXp: true,
+        passportRequiredForPlay: true,
+        telegramMembershipRequiredForXp: participationIdentityRequired,
         canonicalAxoCorroborationRequired: Boolean(canonicalAxoAddress),
         canonicalAxoQuestAccessMigration: 'VERIFIED_HISTORICAL_RECEIPT_OR_CURRENT_CORROBORATION',
         currentAxoCorroborationRequiredForReferralActivation: Boolean(canonicalAxoAddress),
@@ -3391,7 +3442,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   function chooseArenaForm(address, input) {
     const owner = requireAddress(address); const state = readState(); const player = state.players[owner];
     if (!player) throw new Error('pet_not_hatched');
-    requireGameplayAccess(player);
+    requireGameplayAccess(player, state);
     if (!input || typeof input !== 'object' || Array.isArray(input)
       || !Object.hasOwn(input, 'form') || Object.keys(input).length !== 1) throw new Error('arena_form_invalid');
     arenaIdentity.choose(state, owner, input.form);
@@ -3404,12 +3455,12 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   function arenaForNft(address) {
     const owner = requireAddress(address); const state = readState(); const player = state.players[owner];
     if (!player) throw new Error('pet_not_hatched');
-    requireGameplayAccess(player);
+    requireGameplayAccess(player, state);
     return arenaIdentity.requireEnrollment(state, owner);
   }
   function rename(address, name) {
     const { state, player } = requirePlayer(address); const cleanName = safeText(name, 20); if (cleanName.length < 2) throw new Error('pet_name_too_short');
-    requireGameplayAccess(player);
+    requireGameplayAccess(player, state);
     const nowIso = new Date(now()).toISOString(); player.pet.name = cleanName; player.updatedAt = nowIso; player.pet.lastReply = currentLevel(player.pet.xp) >= 10 ? matureReply('rename', cleanName) : companionReply('rename'); recordEvent(state, 'PET_RENAMED', player.id, {}, nowIso); saveState(state); return snapshot(player.ownerAddress);
   }
   function linkVerifiedSocialIdentity(address, platform, identity = {}) {
@@ -3592,9 +3643,10 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     const telegramVerified = telegram?.verification === 'PLATFORM_VERIFIED' && telegram.providerUserId === cleanProviderUserId;
     const xVerified = x?.verification === 'PLATFORM_VERIFIED' && /^\d{1,24}$/.test(String(x.providerUserId || ''));
     const membership = telegramMembershipView(player, now());
+    const passport = verifiedPetPassport(state, player);
     return {
-      allowed: telegramVerified && xVerified && membership.verified,
-      missing: [telegramVerified ? null : 'telegram', xVerified ? null : 'x', membership.verified ? null : 'axo_telegram_membership'].filter(Boolean),
+      allowed: passport && telegramVerified && xVerified && membership.verified,
+      missing: [passport ? null : 'social_passport', telegramVerified ? null : 'telegram', xVerified ? null : 'x', membership.verified ? null : 'axo_telegram_membership'].filter(Boolean),
       pet: { name: player.pet.name, genesisId: player.pet.genesisId, level: currentLevel(player.pet.xp) },
       telegramMembership: membership,
     };
@@ -3615,6 +3667,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     metadata = {},
     awardedAt = new Date(now()).toISOString(),
   } = {}) {
+    requireGameplayAccess(player, state);
     state.crewMissions ||= defaultCrewMissions();
     state.crewMissions.xpLedger ||= [];
     const xp = Math.max(0, Math.min(100, Math.floor(Number(amount || 0))));
@@ -3653,7 +3706,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function ensureReferralCode(address) {
     const { state, player } = requirePlayer(address);
-    requireGameplayAccess(player);
+    requireGameplayAccess(player, state);
     state.crewMissions = normalizeCrewMissions(state.crewMissions);
     if (!referralCodeValue(player.crew?.referralCode)) {
       player.crew ||= {};
@@ -3728,7 +3781,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   function createPetShareCard(address, input = {}) {
     const referral = ensureReferralCode(address);
     const { state, player } = requirePlayer(address);
-    requireGameplayAccess(player);
+    requireGameplayAccess(player, state);
     const variant = ['AUTO', 'PASSPORT', 'CALL', 'MILESTONE'].includes(String(input.variant || '').toUpperCase())
       ? String(input.variant).toUpperCase()
       : 'AUTO';
@@ -4740,7 +4793,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     state.crewMissions = normalizeCrewMissions(state.crewMissions);
     const referrer = Object.values(state.players).find((candidate) => referralCodeValue(candidate.crew?.referralCode) === code);
     if (!referrer) throw new Error('crew_referral_code_not_found');
-    requireGameplayAccess(referrer);
+    requireGameplayAccess(referrer, state);
     let existing = state.crewMissions.referralStarts[identityKey];
     if (existing && existing.status !== 'ACTIVATED' && Date.parse(existing.expiresAt || 0) <= now()) {
       archiveExpiredReferralStart(state, existing, identityKey);
@@ -4832,7 +4885,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   function webReferralWalletConnectionState(state, owner, code) {
     const referrer = Object.values(state.players).find((candidate) => referralCodeValue(candidate.crew?.referralCode) === code);
     if (!referrer) throw new Error('crew_referral_code_not_found');
-    requireGameplayAccess(referrer);
+    requireGameplayAccess(referrer, state);
     const existing = state.crewMissions.webReferralStarts[owner] || null;
     const existingIsLive = existing && (existing.status === 'ACTIVATED' || Date.parse(existing.expiresAt || 0) > now());
     if (existingIsLive) {
@@ -5136,8 +5189,8 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   } = {}) {
     const referrer = state.players[start.referrerPlayerId];
     if (!referrer) throw new Error('crew_referrer_unavailable');
-    requireXpParticipation(claimant);
-    requireXpParticipation(referrer);
+    requireXpParticipation(claimant, state);
+    requireXpParticipation(referrer, state);
     const sourceChannel = start.sourceChannel === 'WEB' ? 'WEB' : 'TELEGRAM';
     if (sourceChannel === 'WEB' && !hasCanonicalAxoCorroboration(state, claimant.id)) throw new Error('canonical_axo_corroboration_required');
     if (sourceChannel === 'WEB' && !hasCanonicalAxoCorroboration(state, referrer.id)) throw new Error('crew_referrer_canonical_axo_required');
@@ -5932,7 +5985,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     state.crewMissions = normalizeCrewMissions(state.crewMissions);
     const creator = playerForTelegramIdentity(state, providerUserId);
     if (!creator) throw new Error('telegram_pet_link_required');
-    requireGameplayAccess(creator);
+    requireGameplayAccess(creator, state);
     const x = creator.social?.identities?.x;
     if (x?.verification !== 'PLATFORM_VERIFIED') throw new Error('x_identity_required');
     const target = normalizeCommunityRaidTarget(input.targetUrl);
@@ -6035,7 +6088,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     state.crewMissions = normalizeCrewMissions(state.crewMissions);
     const creator = playerForTelegramIdentity(state, providerUserId);
     if (!creator) throw new Error('telegram_pet_link_required');
-    requireGameplayAccess(creator);
+    requireGameplayAccess(creator, state);
     const raid = state.crewMissions.raids[safeText(raidId, 80)];
     if (!raid) throw new Error('crew_raid_not_found');
     if (raid.kind !== 'COMMUNITY' || raid.createdByPlayerId !== creator.id) throw new Error('crew_raid_creator_required');
@@ -6104,6 +6157,11 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     if (creator.moderation?.status === 'SUSPENDED') {
       const changed = raid.creatorRewardStatus !== 'HELD_ACCOUNT_SUSPENDED';
       raid.creatorRewardStatus = 'HELD_ACCOUNT_SUSPENDED';
+      return { changed, status: raid.creatorRewardStatus, xpAwarded: 0 };
+    }
+    if (!verifiedPetPassport(state, creator)) {
+      const changed = raid.creatorRewardStatus !== 'HELD_PASSPORT_REQUIRED';
+      raid.creatorRewardStatus = 'HELD_PASSPORT_REQUIRED';
       return { changed, status: raid.creatorRewardStatus, xpAwarded: 0 };
     }
     if (eligibility?.eligible !== true) {
@@ -6200,7 +6258,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     state.crewMissions = normalizeCrewMissions(state.crewMissions);
     const player = playerForTelegramIdentity(state, providerUserId);
     if (!player) throw new Error('telegram_pet_link_required');
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     const raid = state.crewMissions.raids[safeText(raidId, 80)];
     if (!raid) throw new Error('crew_raid_not_found');
     const view = crewRaidView(state, raid, player.id, now());
@@ -6302,7 +6360,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function care(address, action, context = {}) {
     const { state, player } = requirePlayer(address); const currentMs = now(); const day = isoDay(currentMs); const cleanAction = safeText(action, 20); const source = normalizeCareSource(context.source);
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     if (!['play', 'rest', 'train'].includes(cleanAction)) throw new Error('care_action_invalid');
     player.care.dailyActions ||= {}; if (player.care.dailyActions[cleanAction] === day) throw new Error('care_action_already_used');
     const nowIso = new Date(currentMs).toISOString();
@@ -6347,7 +6405,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function pet(address, input = {}, context = {}) {
     const { state, player } = requirePlayer(address);
-    requireGameplayAccess(player);
+    requireGameplayAccess(player, state);
     const rawDurationMs = Number(input.durationMs || 0);
     const durationMs = Number.isFinite(rawDurationMs) ? Math.max(0, Math.min(120_000, Math.round(rawDurationMs))) : 0;
     const currentMs = now(); const source = normalizeCareSource(context.source); const interaction = safeText(input.interaction, 40).toUpperCase() || 'TOUCH';
@@ -6377,7 +6435,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function equipItem(address, input = {}) {
     const { state, player } = requirePlayer(address);
-    requireGameplayAccess(player);
+    requireGameplayAccess(player, state);
     const itemId = safeText(input.itemId, 120); const slot = safeText(input.slot, 20).toLowerCase();
     if (!ITEM_SLOTS.includes(slot)) throw new Error('inventory_slot_invalid');
     player.pet.inventory = normalizeInventory(player.pet.inventory);
@@ -6419,7 +6477,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function learnSkill(address, skillId) {
     const { state, player } = requirePlayer(address); const id = safeText(skillId, 60); const node = SKILL_TREE[id]; if (!node) throw new Error('skill_invalid');
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     player.pet.skills ||= []; if (player.pet.skills.includes(id)) throw new Error('skill_already_learned');
     const level = currentLevel(player.pet.xp); const points = skillPoints(player); if (!points.available) throw new Error('skill_points_exhausted'); if (level < node.level) throw new Error('skill_level_locked');
     if (node.capstone) { const tierThree = player.pet.skills.filter((selected) => SKILL_TREE[selected]?.tier === 3).length; if (tierThree < 2) throw new Error('skill_capstone_requires_two_routes'); }
@@ -6428,7 +6486,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function completeFirstTrail(address, input = {}) {
     const { state, player } = requirePlayer(address);
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     player.onboarding.firstTrail ||= { completed: false };
     if (player.onboarding.firstTrail.completed) throw new Error('first_trail_already_completed');
     if (!player.onboarding.cared) throw new Error('first_trail_bond_required');
@@ -6456,7 +6514,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function prepareContribution(address, input) {
     const { state, player } = requirePlayer(address); const owner = player.ownerAddress; const day = isoDay(now()); const today = state.contributions.filter((item) => item.playerId === owner && item.day === day);
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     if (player.moderation?.status === 'SUSPENDED') throw new Error('hatchery_account_suspended');
     if (player.moderation?.alphaMining?.status === 'BLOCKED') throw new Error('alpha_mining_wallet_blocked');
     const dailyTasks = personalizedTasks(player, readJson(radarFile, {}), now());
@@ -6536,9 +6594,9 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   async function contribute(address, input, context = {}) {
     if (input?.chainId !== undefined) {
-      const { subjectKey } = require('../chains/registry');
       const { owner, state, player } = requirePlayer(address);
-      requireXpParticipation(player);
+      requireXpParticipation(player, state);
+      const { subjectKey } = require('../chains/registry');
       if (player.moderation?.alphaMining?.status === 'BLOCKED') throw new Error('alpha_mining_wallet_blocked');
       requireCanonicalAxoQuestAccess(state, player);
       if (input.type !== 'contract_scout' || input.taskId !== 'cross_chain_nomination' || input.upgradeContributionId || input.alphaCall) throw new Error('cross_chain_nomination_only');
@@ -6902,6 +6960,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     const owner = requireAddress(address);
     const receiptId = safeText(contributionId, 60);
     const initial = readState();
+    requireXpParticipation(initial.players[owner], initial);
     const existing = initial.contributions.find((item) => item.id === receiptId && item.playerId === owner);
     if (!existing) throw new Error('contract_alpha_upgrade_receipt_not_found');
     if (existing.type !== 'contract_scout' || String(existing.taskId || '').startsWith('project:')) throw new Error('contract_alpha_upgrade_receipt_invalid');
@@ -6920,7 +6979,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       const player = state.players[owner];
       const contribution = state.contributions.find((item) => item.id === receiptId && item.playerId === owner);
       if (!player || !contribution) throw new Error('contract_alpha_upgrade_receipt_not_found');
-      requireXpParticipation(player);
+      requireXpParticipation(player, state);
       if (contribution.alphaCall) throw new Error('contract_alpha_already_structured');
       if (contribution.day !== isoDay(now())) throw new Error('contract_alpha_upgrade_window_expired');
       const createdAt = new Date(now()).toISOString();
@@ -7068,7 +7127,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   function claimHatchShare(address, postUrl) {
     if (!socialRewardMissionsActive) throw new Error('social_reward_missions_retired');
     const { state, player } = requirePlayer(address); const normalizedPostUrl = normalizeXStatusUrl(postUrl);
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     if (!normalizedPostUrl) throw new Error('x_status_url_required');
     player.social ||= {}; player.social.hatchAnnouncement ||= { status: 'AVAILABLE' };
     if (player.social.hatchAnnouncement.status === 'CLAIMED') throw new Error('hatch_share_already_claimed');
@@ -7086,7 +7145,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   function claimDailySocialFeeding(address, input = {}, context = {}) {
     if (!socialRewardMissionsActive) throw new Error('social_reward_missions_retired');
     const { state, player } = requirePlayer(address); const platform = safeText(input.platform, 20).toLowerCase();
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     requireCanonicalAxoQuestAccess(state, player);
     if (!['x', 'telegram'].includes(platform)) throw new Error('social_feeding_platform_invalid');
     const xIdentity = player.social?.identities?.x;
@@ -7147,7 +7206,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   function claimDailyXEngagement(address, input = {}, context = {}) {
     if (!socialRewardMissionsActive) throw new Error('social_reward_missions_retired');
     const { state, player } = requirePlayer(address);
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     requireCanonicalAxoQuestAccess(state, player);
     const xIdentity = player.social?.identities?.x;
     const telegramIdentity = player.social?.identities?.telegram;
@@ -7207,7 +7266,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   function claimDailySocialCreatorContribution(address, input = {}, context = {}) {
     if (!socialCreatorMissionsActive) throw new Error('social_creator_missions_paused');
     const { state, player } = requirePlayer(address);
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     if (!participationGateView(player, now()).complete) throw new Error('hatchery_crew_passport_required');
     requireCanonicalAxoQuestAccess(state, player);
     const kind = safeText(input.kind, 32).toLowerCase();
@@ -7323,7 +7382,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       daily: deck,
       community: communityReadiness(state),
       calibration: calibrationView(state, player, currentMs),
-      participation: participationGateView(player, currentMs),
+      participation: participationGateView(player, currentMs, participationIdentityRequired, verifiedPetPassport(state, player)),
       rewardHolding: rewardHoldingView(player),
       sprint: sprint ? { ...sprint, playerStanding: standing } : null,
       intelligence: personalizedIntel(player, state, radar, alpha, narrative),
@@ -7398,6 +7457,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function reactToMissionControlProject(address, input = {}) {
     const { state, player } = requirePlayer(address); const tokenAddress = normalizeAddress(input.address);
+    requireGameplayAccess(player, state);
     if (!tokenAddress) throw new Error('project_reaction_address_invalid');
     const verdict = safeText(input.verdict, 24).toUpperCase();
     if (!['GOOD_PICK', 'NOT_CONVINCED'].includes(verdict)) throw new Error('project_reaction_verdict_invalid');
@@ -7413,7 +7473,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function claimMissionControlChest(address) {
     const { state, player } = requirePlayer(address); const deck = missionDeck(state, player, now());
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     if (!deck.complete) throw new Error('daily_missions_incomplete');
     if (deck.claimed) throw new Error('daily_chest_already_claimed');
     const claimedAt = new Date(now()).toISOString(); player.missionControl ||= { watchlist: [], dailyClaims: {} }; player.missionControl.dailyClaims ||= {};
@@ -7423,7 +7483,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function claimCrewMilestones(address) {
     const { state, player } = requirePlayer(address);
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     if (player.moderation?.status === 'SUSPENDED') throw new Error('hatchery_account_suspended');
     const currentMs = now();
     const view = crewMilestonesView(state, player, currentMs);
@@ -7504,7 +7564,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }
   function completeCalibration(address, input = {}) {
     const { state, player } = requirePlayer(address); const currentMs = now(); const view = calibrationView(state, player, currentMs);
-    requireXpParticipation(player);
+    requireXpParticipation(player, state);
     if (!view.available) throw new Error('calibration_already_completed_today');
     if (safeText(input.caseId, 60) !== view.challenge.id || !view.challenge.choices.includes(input.choice)) throw new Error('calibration_choice_invalid');
     const challenge = CALIBRATION_CASES.find((item) => item.id === view.challenge.id); const correct = input.choice === challenge.answer;
@@ -7551,6 +7611,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
   }) {
     if (!player || !Number.isInteger(Number(amount)) || Number(amount) === 0) throw new Error('alpha_reward_record_invalid');
     const timestampMs = Date.parse(recordedAt || 0);
+    if (amount > 0) requireGameplayAccess(player, state);
     if (!Number.isFinite(timestampMs)) throw new Error('alpha_reward_time_invalid');
     const attributionMs = Date.parse(attributedAt || recordedAt || 0);
     if (!Number.isFinite(attributionMs)) throw new Error('alpha_reward_attribution_time_invalid');
@@ -7610,6 +7671,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       || CREW_MILESTONE_XP_REASON_CODES[reasonCode]
       || CONTRACT_QUEST_XP_REASON_CODES[reasonCode];
     if (!player || !rule || !Number.isInteger(cleanAmount) || cleanAmount === 0 || Math.abs(cleanAmount) > Number(rule.maximumXp || 0)) throw new Error('epoch_xp_reward_invalid');
+    if (cleanAmount > 0) requireGameplayAccess(player, state);
     const attributionMs = Date.parse(attributedAt || recordedAt || 0);
     if (!Number.isFinite(attributionMs) || !/^0x[0-9a-f]{64}$/i.test(String(evidenceHash || '')) || !/^0x[0-9a-f]{64}$/i.test(String(sourceHash || ''))) throw new Error('epoch_xp_evidence_invalid');
     const action = {
@@ -8711,7 +8773,9 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       const settlementFresh = Number.isFinite(settlementCheckedMs) && Number.isFinite(exitMs)
         && Math.abs(settlementCheckedMs - exitMs) <= PROJECT_SAFETY_TTL_MS + 15 * 60_000;
       const researchEligible = contribution.receiptClass === 'EVIDENCE_RECEIPT' && contribution.consensusEligible === true;
-      const performanceRewardEligible = score.scored === true
+      const player = refreshed.players[contribution.playerId];
+      const passportReady = verifiedPetPassport(refreshed, player);
+      const performanceRewardEligible = passportReady && score.scored === true
         && score.performanceXp > 0
         && initialSafety.eligible === true
         && settlementSafety.eligible === true
@@ -8720,12 +8784,12 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       const calculatedPerformanceXp = Number(score.performanceXp || 0);
       const awardedPerformanceXp = performanceRewardEligible ? calculatedPerformanceXp : 0;
       const rewardWithholdingReason = performanceRewardEligible || calculatedPerformanceXp <= 0 ? null
+        : !passportReady ? 'SOCIAL_PASSPORT_REQUIRED'
         : initialSafety.eligible !== true ? `INITIAL_${initialSafety.reason || 'MECHANICAL_CLEARANCE_REQUIRED'}`
           : settlementSafety.eligible !== true ? `SETTLEMENT_${settlementSafety.reason || 'MECHANICAL_CLEARANCE_REQUIRED'}`
             : !settlementFresh ? 'SETTLEMENT_SAFETY_EVIDENCE_STALE'
               : !researchEligible ? 'EVIDENCE_RECEIPT_AND_REWARD_IDENTITY_REQUIRED'
                 : 'PERFORMANCE_REWARD_WITHHELD';
-      const player = refreshed.players[contribution.playerId];
       const scoredAt = new Date(currentMs).toISOString();
       contribution.alphaCall.safety = { initial: initialSafety, settlement: settlementSafety };
       contribution.alphaCall.performance = {
@@ -8915,6 +8979,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     const petXpDelta = Number(input.petXpDelta || 0);
     const epochXpDelta = Number(input.epochXpDelta || 0);
     const reason = safeText(input.reason, 500);
+    if (petXpDelta > 0 || epochXpDelta > 0) requireGameplayAccess(player, state);
     if (![petXpDelta, epochXpDelta].every((value) => Number.isInteger(value) && Math.abs(value) <= ALPHA_CORRECTION_MAX_ABS_XP) || (!petXpDelta && !epochXpDelta)) throw new Error('player_ledger_adjustment_invalid');
     if (reason.length < 12) throw new Error('player_ledger_adjustment_reason_required');
     if (Number(player.pet.xp || 0) + petXpDelta < 0) throw new Error('pet_xp_adjustment_below_zero');
@@ -8949,6 +9014,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     if (contributionBaseXp(contribution) <= 0) throw new Error('alpha_spotlight_receipt_not_reward_eligible');
     const player = state.players[contribution.playerId];
     if (!player || player.moderation?.status === 'SUSPENDED' || player.moderation?.alphaMining?.status === 'BLOCKED') throw new Error('alpha_spotlight_player_blocked');
+    requireGameplayAccess(player, state);
     if (contribution.petGenesisId && contribution.petGenesisId !== player.pet.genesisId) throw new Error('alpha_spotlight_pet_replaced');
     const awardedAt = new Date(now()).toISOString();
     const evidenceHash = `0x${crypto.createHash('sha256').update(JSON.stringify({ contributionId, entityKey: contribution.entityKey, qualityScore: contribution.evidence?.qualityScore || 0, reason })).digest('hex')}`;
@@ -8981,6 +9047,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
     const state = readState(); const actor = requireStaff(state, actorAddress, true); const owner = requireAddress(targetAddress); const player = state.players[owner];
     if (!player) throw new Error('pet_not_hatched');
     const amount = Number(input.amount); const reasonCode = safeText(input.reasonCode, 80).toUpperCase(); const reason = safeText(input.reason, 500); const evidenceUrl = safeUrl(input.evidenceUrl); const sourceContributionId = safeText(input.sourceContributionId, 80) || null;
+    if (amount > 0) requireGameplayAccess(player, state);
     if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > ALPHA_CORRECTION_MAX_ABS_XP) throw new Error('alpha_xp_adjustment_amount_invalid');
     if (!ALPHA_ADMIN_ADJUSTMENT_REASONS.includes(reasonCode)) throw new Error('alpha_xp_adjustment_reason_code_invalid');
     if (reason.length < 12) throw new Error('alpha_xp_adjustment_reason_required');
@@ -9413,7 +9480,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       if (String(player.pet.nft.transactionHash).toLowerCase() === String(receipt.transactionHash).toLowerCase()) return snapshot(owner);
       throw new Error('pet_nft_already_minted');
     }
-    requireGameplayAccess(player);
+    requireGameplayAccess(player, state);
     arenaIdentity.requireEnrollment(state, owner);
     const recordedAt = new Date(now()).toISOString();
     player.pet.nft = {
@@ -9780,7 +9847,7 @@ function createHatcheryEngine({ stateFile, databaseFile = null, radarFile, alpha
       .sort((a, b) => String(a.occurredAt).localeCompare(String(b.occurredAt)) || a.id.localeCompare(b.id))
       .slice(0, boundedLimit);
   }
-  return { snapshot, hatch, chooseArenaForm, arenaForNft, replacementPreview, replacePet, rename, linkVerifiedSocialIdentity, recordTelegramMembership, unlinkSocialIdentity, verifiedSocialIdentity, ownerForVerifiedSocialIdentity, communityAccessForTelegramUser, recordRewardHolding, reconcileCanonicalAxoQuestAccess, ensureReferralCode, createPetShareCard, petShareCardByCode, recordReferralStart, webReferralPublic, webReferralWalletPreflight, recordWebReferralStart, recordWebReferralOnboardingAction, webReferralActivationPlan, activateWebReferral, webReferralView, reconcileCommunityReferralMilestones, communityReferralLeaderboard, adminReferralContest, setReferralContest, cancelReferralContest, referralRewardSetupRows, markReferralRewardRegistered, recordWebReferralPurchase, referralActivationPlan, activateReferralForTelegramUser, crewMissionSnapshotForTelegramUser, crewInviteForTelegramUser, createCrewRaid, createCommunityCrewRaidForTelegramUser, publishCommunityCrewRaidForTelegramUser, discardCommunityCrewRaidForTelegramUser, settleCrewRaidCreatorRewardsForTelegramUser, crewRaidCreatorRewardPlan, cancelCrewRaid, crewRaidById, claimCrewRaidContributionForTelegramUser, care, pet, equipItem, learnSkill, completeFirstTrail, completeCalibration, contribute, upgradeContractAlpha, claimHatchShare, claimDailySocialFeeding, claimDailyXEngagement, claimDailySocialCreatorContribution, missionControl, missionControlPreferences, updateProjectPreference, updateLiveStream, updateWatchlist, reactToMissionControlProject, claimMissionControlChest, claimCrewMilestones, leaderboard, communityHolderCandidates, communityCelebrations, alphaDashboard, alphaEpochProfile, epochRewardsBoard, epochRewardPool, setEpochRewardPool, confirmEpochResult, epochSettlementParticipants, recordEpochHoldingSnapshot, prepareEthEpochSettlement, ethEpochClaimProof, alphaProtocolSummary, reconcileAlphaProtocolPets, alphaProtocolWalletActions, alphaProtocolClaimProof, markAlphaProtocolWalletAction, alphaProtocolOutbox, markAlphaProtocolSafeAction, prepareAlphaSettlement, scoreAlphaCalls, sprintList, staffContext, staffDirectory, setStaffRole, setModerator, adminPetList, adminPetDetail, adminUpdatePet, adjustPlayerLedger, awardAlphaSpotlight, adjustAlphaXp, setAlphaMiningBlock, createSprint, launchSeasonZero, updateSprint, transitionSprint, finalizeSprint, intelligenceReport, resolveOutcome, briefing, telemetryReport, migrateStoredState, exportAccount, recordPetNftMint, recordPetNftUpdate, deleteAccount, runMaintenance, repositoryHealth: () => repository.health ? repository.health() : { kind: repository.kind }, protocolStore: repository.protocol, close: () => repository.close(), aggregateIntelligence: () => aggregateIntelligence(readState().contributions) };
+  return { snapshot, hatch, restorePetWallet, requirePetAccess, chooseArenaForm, arenaForNft, replacementPreview, replacePet, rename, linkVerifiedSocialIdentity, recordTelegramMembership, unlinkSocialIdentity, verifiedSocialIdentity, ownerForVerifiedSocialIdentity, communityAccessForTelegramUser, recordRewardHolding, reconcileCanonicalAxoQuestAccess, ensureReferralCode, createPetShareCard, petShareCardByCode, recordReferralStart, webReferralPublic, webReferralWalletPreflight, recordWebReferralStart, recordWebReferralOnboardingAction, webReferralActivationPlan, activateWebReferral, webReferralView, reconcileCommunityReferralMilestones, communityReferralLeaderboard, adminReferralContest, setReferralContest, cancelReferralContest, referralRewardSetupRows, markReferralRewardRegistered, recordWebReferralPurchase, referralActivationPlan, activateReferralForTelegramUser, crewMissionSnapshotForTelegramUser, crewInviteForTelegramUser, createCrewRaid, createCommunityCrewRaidForTelegramUser, publishCommunityCrewRaidForTelegramUser, discardCommunityCrewRaidForTelegramUser, settleCrewRaidCreatorRewardsForTelegramUser, crewRaidCreatorRewardPlan, cancelCrewRaid, crewRaidById, claimCrewRaidContributionForTelegramUser, care, pet, equipItem, learnSkill, completeFirstTrail, completeCalibration, contribute, upgradeContractAlpha, claimHatchShare, claimDailySocialFeeding, claimDailyXEngagement, claimDailySocialCreatorContribution, missionControl, missionControlPreferences, updateProjectPreference, updateLiveStream, updateWatchlist, reactToMissionControlProject, claimMissionControlChest, claimCrewMilestones, leaderboard, communityHolderCandidates, communityCelebrations, alphaDashboard, alphaEpochProfile, epochRewardsBoard, epochRewardPool, setEpochRewardPool, confirmEpochResult, epochSettlementParticipants, recordEpochHoldingSnapshot, prepareEthEpochSettlement, ethEpochClaimProof, alphaProtocolSummary, reconcileAlphaProtocolPets, alphaProtocolWalletActions, alphaProtocolClaimProof, markAlphaProtocolWalletAction, alphaProtocolOutbox, markAlphaProtocolSafeAction, prepareAlphaSettlement, scoreAlphaCalls, sprintList, staffContext, staffDirectory, setStaffRole, setModerator, adminPetList, adminPetDetail, adminUpdatePet, adjustPlayerLedger, awardAlphaSpotlight, adjustAlphaXp, setAlphaMiningBlock, createSprint, launchSeasonZero, updateSprint, transitionSprint, finalizeSprint, intelligenceReport, resolveOutcome, briefing, telemetryReport, migrateStoredState, exportAccount, recordPetNftMint, recordPetNftUpdate, deleteAccount, runMaintenance, repositoryHealth: () => repository.health ? repository.health() : { kind: repository.kind }, protocolStore: repository.protocol, close: () => repository.close(), aggregateIntelligence: () => aggregateIntelligence(readState().contributions) };
 }
 
 module.exports = { SCHEMA_VERSION, ABILITIES, TASKS, ROUTES, SPECIALTY_ARCHETYPES, CARE_SOURCES, ITEM_SLOTS, LINEAGES, LINEAGE_CARE_TRAITS, LINEAGE_TRAIL_ITEMS, SKILL_TREE, LEVELS, PET_STAGES, GROWTH_FORMS, MAX_LEVEL, HATCH_SHARE_XP, DAILY_SOCIAL_FEEDING_XP, DAILY_PROMOTION_BONUS_XP, CONTRACT_DISCOVERY_XP, MULTICHAIN_CONTRACT_DISCOVERY_XP, CONTRACT_DISCOVERY_CORROBORATED_XP, CONTRACT_JUDGMENT_XP, CONTRACT_JUDGMENT_CORROBORATED_XP, PROJECT_HIGH_SCORE_MINIMUM, MISSION_CONTROL_DAILY_XP, CREW_MILESTONE_TIERS, CREW_MILESTONE_EVENT_TYPES, REFERRAL_WELCOME_XP, REFERRAL_SCOUT_XP, REFERRAL_WEEKLY_REWARD_CAP, REFERRAL_MINIMUM_PURCHASE_RAW, REFERRAL_REWARD_AMOUNT_RAW, RAID_DAILY_REWARD_CAP, RAID_DEFAULT_XP, COMMUNITY_RAID_CREATOR_XP, COMMUNITY_RAID_DEFAULT_GOAL, PET_HAPPINESS_GAIN, PET_HAPPINESS_COOLDOWN_MS, PET_MIN_TOUCH_MS, PET_PURR_HOLD_MS, FEEDING_COOLDOWN_MS, CONTRACT_ALPHA_SUBMISSIONS_PER_WALLET_DAY, ALPHA_CALL_HORIZONS, ALPHA_CALL_DISCLOSURES, ALPHA_CALL_HYPOTHETICAL_TRADE_USD, ALPHA_EPOCH_SETTLEMENT_BUFFER_MS, ALPHA_MINIMUM_OUTCOME_WINDOW_MS, SPRINT_MIN_DURATION_MS, SPRINT_MAX_DURATION_MS, SPRINT_MAX_BONUS_XP, createHatcheryEngine, buildTasks, currentLevel, currentStage, leadingAbility, specialtyArchetype, lineageCareTrait, publicCareState, validateContribution, validateAlphaCall, alphaOutcomeWindow, alphaPerformanceSafety, buildIntelligence, projectPulse, projectFidelity, projectQuestViews, isHighScoreProjectView, entityKey, normalizeXStatusUrl, normalizeTelegramPostUrl, normalizeSocialHandle, normalizeAxoRaidTarget, normalizeCommunityRaidTarget, normalizeRaidContribution, crewRaidStatus, lineageForSeed, xpFromEvent, sprintPointsFromEvent, communityReadiness, calibrationView, sprintStatus, resolveOutcomeInState, tokenSnapshot, communityProjectMarket, missionDeck, crewMilestonesView, telegramMembershipView, dailyContractQuestView, dailyXEngagementView, dailyPromotionQuestView, dailySocialCreatorMissionsView, playerLedgerView, participationGateView };

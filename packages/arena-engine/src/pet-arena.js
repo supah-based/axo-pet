@@ -1,5 +1,6 @@
 'use strict';
 const path = require('node:path');
+const { createPassportArenaAuth } = require('../../pet-domain/src/arena-session');
 const { v5LoadoutFromGearItems, v5WebsiteVisualState } = require('../hatchery/pet-visual-v5');
 const { version: arenaRelease } = require('../../labs/pet-arena/package.json');
 
@@ -17,19 +18,21 @@ function mountPetArena(app, { currentSession, hatchery, sessionSecret, visualCat
     const service = new ArenaService({ matchmaking: true, privacyMode: 'strict', store, file: store ? null : (stateFile || path.join(__dirname, '../../state/pet-arena/free-play.json')) });
     const api = http.createArenaRouter({
       service,
-      async authenticate(req) {
-        const session = currentSession(req);
-        if (!session?.address) return null;
-        const snapshot = hatchery.snapshot(session.address);
-        const gear = snapshot.hatched && typeof resolveGear === 'function' ? await resolveGear(session.address) : null;
-        const loadout = gear?.status === 'VERIFIED_ONCHAIN' ? v5LoadoutFromGearItems(gear.items) : {};
-        const visual = snapshot.hatched ? v5WebsiteVisualState(snapshot.pet, {
-          catalog: visualCatalog,
-          level: snapshot.pet.level,
-          loadout,
-        }) : null;
-        return hatcheryIdentity(snapshot, { address: session.address, secret: sessionSecret, visual, gear });
-      },
+      authenticate: createPassportArenaAuth({
+        authenticate: currentSession,
+        hatchery,
+        async resolve(_request, address) {
+          const snapshot = hatchery.snapshot(address);
+          const gear = snapshot.hatched && typeof resolveGear === 'function' ? await resolveGear(address) : null;
+          const loadout = gear?.status === 'VERIFIED_ONCHAIN' ? v5LoadoutFromGearItems(gear.items) : {};
+          const visual = snapshot.hatched ? v5WebsiteVisualState(snapshot.pet, {
+            catalog: visualCatalog,
+            level: snapshot.pet.level,
+            loadout,
+          }) : null;
+          return hatcheryIdentity(snapshot, { address, secret: sessionSecret, visual, gear });
+        },
+      }),
       originAllowed(origin) { return origin === 'https://axo.pet' || origin === 'https://www.axo.pet'; },
     });
     timer = setInterval(() => { try { service.tick(); } catch (error) { console.error('Arena timer persistence failed:', error.message); } }, 250);

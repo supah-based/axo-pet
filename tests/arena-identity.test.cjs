@@ -15,13 +15,13 @@ const now = Date.parse('2026-10-24T11:00:00Z');
 const proof = id => ({ providerUserId: id, handle: `player${id}`, verifiedAt: new Date(now).toISOString(), verification: 'PLATFORM_VERIFIED' });
 const identities = () => ({ x: proof('81'), telegram: proof('82') });
 const legacy = (genesisId = 'AXO-000098967F') => ({
-  ownerAddress: owner, social: { identities: identities() },
+  ownerAddress: owner, walletVerified: true, social: { identities: identities() },
   pet: { genesisId, xp: 470, nft: { tokenId: '37', status: 'MINTED_SOULBOUND' } },
 });
 
 // Run the actual engine with only its omitted host ports stubbed. In
 // particular, read a serialized state on every request to catch missing writes.
-function fixture() {
+function fixture(options = {}) {
   const file = require.resolve('../packages/pet-domain/src/engine.js');
   const sourceRequire = createRequire(file);
   let serialized;
@@ -45,7 +45,7 @@ function fixture() {
   };
   const adapter = { exports: {} };
   compileFunction(readFileSync(file, 'utf8'), ['require', 'module'], { filename: file })(hostRequire, adapter);
-  const api = adapter.exports.createHatcheryEngine({ now: () => now });
+  const api = adapter.exports.createHatcheryEngine({ now: () => now, ...options });
   return { api, data: () => JSON.parse(serialized), restore: value => { serialized = JSON.stringify(value); } };
 }
 
@@ -230,4 +230,135 @@ test('legacy social accounts cannot be passed off as complete, and a valid new m
   Object.assign(existing.players[owner].pet.nft, { status: 'MINTED_SOULBOUND', transactionHash: receipt.transactionHash, tokenId: receipt.tokenId });
   restore(existing);
   assert.equal(api.recordPetNftMint(owner, receipt).pet.nft.tokenId, receipt.tokenId);
+});
+
+test('a disconnect blocks pet activity, training, claims, intel and XP even without the optional group rule', async () => {
+  const { api, data } = fixture({ socialRewardMissionsActive: true, socialCreatorMissionsActive: true });
+  for (const [platform, receipt] of Object.entries(identities())) api.linkVerifiedSocialIdentity(owner, platform, receipt);
+  const { pet } = api.hatch(owner, 'Baby');
+  assert.equal(api.requirePetAccess(owner, { xp: true }).genesisId, pet.genesisId);
+  assert.equal(api.snapshot(owner).player.participation.complete, true);
+  assert.equal(api.care(owner, 'play').pet.xp, 2);
+  const skill = api.snapshot(owner).player.onboarding.instinctNodes[0].id;
+  for (const [platform, receipt] of Object.entries(identities())) {
+    api.unlinkSocialIdentity(owner, platform);
+    const before = data();
+    const snapshot = api.snapshot(owner);
+    assert.equal(snapshot.player.participation.complete, false);
+    assert.equal(snapshot.player.participation.requiredForXp, true);
+    assert.equal(snapshot.pet.arena.identityVerified, false);
+    assert.equal(snapshot.pet.genesisId, pet.genesisId);
+    for (const act of [
+      () => api.requirePetAccess(owner), () => api.requirePetAccess(owner, { xp: true }),
+      () => api.pet(owner, { durationMs: 2000 }), () => api.rename(owner, 'Bandit'),
+      () => api.care(owner, 'train'), () => api.care(owner, 'rest'), () => api.learnSkill(owner, skill),
+      () => api.equipItem(owner, {}), () => api.completeFirstTrail(owner), () => api.completeCalibration(owner),
+      () => api.claimHatchShare(owner), () => api.claimDailySocialFeeding(owner), () => api.claimDailyXEngagement(owner),
+      () => api.claimDailySocialCreatorContribution(owner), () => api.claimCrewMilestones(owner), () => api.claimMissionControlChest(owner),
+      () => api.ensureReferralCode(owner), () => api.createPetShareCard(owner), () => api.reactToMissionControlProject(owner, {}),
+    ]) assert.throws(act, /arena_passport_required/);
+    await assert.rejects(api.contribute(owner, { type: 'contract_scout' }), /arena_passport_required/);
+    await assert.rejects(api.contribute(owner, { chainId: 8453 }), /arena_passport_required/);
+    await assert.rejects(api.upgradeContractAlpha(owner, 'test', {}), /arena_passport_required/);
+    assert.deepEqual(data(), before);
+    api.linkVerifiedSocialIdentity(owner, platform, receipt);
+    assert.equal(api.requirePetAccess(owner).identityVerified, true);
+    assert.equal(api.snapshot(owner).pet.xp, 2);
+  }
+  assert.equal(api.care(owner, 'train').pet.xp, 4);
+});
+
+test('legacy proof gaps and ownership conflicts allow inspection but never a pet action or implicit wallet verification', () => {
+  const { api, data, restore } = fixture();
+  for (const [platform, receipt] of Object.entries(identities())) api.linkVerifiedSocialIdentity(owner, platform, receipt);
+  const minted = api.hatch(owner, 'Scout').pet;
+  const original = data();
+  delete original.arenaIdentity;
+  delete original.players[owner].arenaBirth;
+  original.players[owner].pet.xp = 1200;
+  for (const change of [
+    player => { player.walletVerified = false; },
+    player => { delete player.walletVerified; },
+    player => { player.social.identities.x.verification = 'WALLET_SIGNATURE_ATTESTED'; },
+    player => { delete player.social.identities.telegram.verifiedAt; },
+    (player, state) => {
+      state.players[other] = { ...structuredClone(player), ownerAddress: other, id: other };
+      state.players[other].pet.genesisId = 'AXO-0000000000';
+    },
+  ]) {
+    const next = structuredClone(original);
+    change(next.players[owner], next);
+    restore(next);
+    const profile = api.snapshot(owner);
+    assert.equal(profile.pet.genesisId, minted.genesisId);
+    assert.equal(profile.pet.xp, 1200);
+    assert.equal(profile.pet.arena.identityVerified, false);
+    assert.equal(profile.player.participation.complete, false);
+    assert.throws(() => api.requirePetAccess(owner), /arena_passport_required/);
+    assert.throws(() => api.care(owner, 'play'), /arena_passport_required/);
+  }
+  restore(original);
+  assert.equal(api.care(owner, 'play').pet.xp, 1202);
+  assert.equal(api.snapshot(owner).pet.arena.canChoose, true);
+});
+
+test('a configured Telegram group policy remains an additional gate for XP', () => {
+  const { api } = fixture({ participationIdentityRequired: true });
+  for (const [platform, receipt] of Object.entries(identities())) api.linkVerifiedSocialIdentity(owner, platform, receipt);
+  api.hatch(owner, 'Scout');
+  assert.equal(api.requirePetAccess(owner).identityVerified, true);
+  assert.deepEqual(api.snapshot(owner).player.participation.missing, ['membership']);
+  assert.throws(() => api.requirePetAccess(owner, { xp: true }), /hatchery_crew_passport_required/);
+  assert.throws(() => api.care(owner, 'play'), /hatchery_crew_passport_required/);
+});
+
+test('recovery requires a host-verified wallet session and cannot restore a missing provider or change a pet', async () => {
+  const credential = Symbol('opaque session');
+  const { api, data, restore } = fixture({ protocolConfig: {
+    verifyPetWalletSession: async token => token === credential ? { verified: true, address: owner } : null,
+  } });
+  for (const [platform, receipt] of Object.entries(identities())) api.linkVerifiedSocialIdentity(owner, platform, receipt);
+  const original = api.hatch(owner, 'Baby');
+  const old = data();
+  delete old.players[owner].walletVerified;
+  delete old.players[owner].social.identities.telegram;
+  restore(old);
+  await assert.rejects(api.restorePetWallet({ verified: true, address: owner }), /wallet_session_required/);
+  const recovered = await api.restorePetWallet(credential);
+  assert.equal(recovered.pet.genesisId, original.pet.genesisId);
+  assert.equal(recovered.pet.arena.identityVerified, false);
+  assert.throws(() => api.requirePetAccess(owner), /arena_passport_required/);
+  api.linkVerifiedSocialIdentity(owner, 'telegram', proof('82'));
+  assert.equal(api.requirePetAccess(owner).identityVerified, true);
+  await api.restorePetWallet(credential);
+  assert.equal(data().events.filter(row => row.type === 'PET_WALLET_REVERIFIED').length, 1);
+});
+
+test('server Arena admission rechecks both signed login and passport after waiting for gear', async () => {
+  const { createPassportArenaAuth } = require('../packages/pet-domain/src/arena-session');
+  const { api } = fixture();
+  for (const [platform, receipt] of Object.entries(identities())) api.linkVerifiedSocialIdentity(owner, platform, receipt);
+  const { pet } = api.hatch(owner, 'Baby');
+  let session;
+  let beforeReturn = () => {};
+  const arena = createPassportArenaAuth({
+    authenticate: () => session,
+    hatchery: api,
+    resolve: async (_, address) => {
+      assert.equal(address, owner);
+      beforeReturn();
+      return { pet: { genesisId: pet.genesisId } };
+    },
+  });
+  await assert.rejects(arena({ verified: true, address: owner }), /wallet_session_required/);
+  session = { address: owner };
+  await assert.rejects(arena({}), /wallet_session_required/);
+  session = { verified: true, address: owner };
+  assert.equal((await arena({})).pet.genesisId, pet.genesisId);
+  beforeReturn = () => { session.address = other; };
+  await assert.rejects(arena({}), /wallet_session_changed/);
+  session.address = owner;
+  beforeReturn = () => { api.unlinkSocialIdentity(owner, 'x'); };
+  await assert.rejects(arena({}), /arena_passport_required/);
+  await assert.rejects(arena({}), /arena_passport_required/);
 });

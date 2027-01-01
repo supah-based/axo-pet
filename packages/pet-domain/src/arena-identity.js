@@ -166,7 +166,7 @@ function snapshot(state, owner) {
   // legacy records. No grant is made until the operator reconciles the data.
   if (!validGenesis(genesisId) || wallets[wallet] !== genesisId || origins[genesisId] !== wallet) return null;
   const roll = checkRoll(genesisId, player.arenaBirth);
-  const identityVerified = PROVIDERS.every(provider => {
+  const identityVerified = player.walletVerified === true && player.ownerAddress === owner && PROVIDERS.every(provider => {
     const key = socialKey(provider, player.social?.identities?.[provider]);
     return key && providers[key] === wallet;
   });
